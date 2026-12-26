@@ -163,6 +163,7 @@ gem's internals beyond this surface):
 | `rake native:ext` | build **only** the native extension for the Ruby on PATH, against the engine `rake compile` already built in the workspace. Must run without Bundler (`rake native:ext`, default gems only). Must verify the produced artifact loads/exports its minor symbol (the Windows DLL export-symbol gate / dlopen check) and fail loudly otherwise. |
 | `rake gem:pack:<platform>` | pack the `<platform>` gem (canonical name argument, e.g. `gem:pack:powerpc64le-linux-gnu`) from the native files staged in `lib/` — **no compile**, and no cross-platform cleanup needed (the workflow restores a pristine `lib/` per platform). Run as `bundle exec rake gem:pack:<platform>`. It may fetch/stage engine sources itself. |
 | `rake gem:source` | pack the ruby-platform source gem (the sdist: engine + extension compile at install). Run as `bundle exec rake gem:source`. Must be self-contained (stage whatever it carries). |
+| `Gemfile` | the build-container entry point. It is evaluated through a per-container scratch wrapper (`eval_gemfile`), so it must not rely on `path:` entries relative to the Gemfile's own directory — `gemspec` and ordinary gem entries are fine. |
 | `scripts/gem_smoke.rb` | require the **installed** gem and round-trip the public surface; exit non-zero on any failure. Used by `verify-gems` (local .gem) and by the smoke workflow (published gem). |
 | `scripts/gem_verify.rb` | optional: pre-publish packaging-doctrine assertions on the installed gem. Run when present. |
 | `lib/<gem>/version.rb` | defines `<Module>::VERSION = "x.y.z[.w]"` (the bump job edits this file; a repo still carrying VERSION in `lib/<gem>.rb` is accepted, but the canonical home is `lib/<gem>/version.rb`). |
@@ -186,6 +187,21 @@ Environment the build jobs provide:
   native:ext` on every further minor). `QEMU` is set inside an emulated
   (qemu) cell — a repo that trains PGO should skip training when it is
   set.
+- `bundle install` in a container NEVER touches `/work/Gemfile.lock`: it
+  runs against a per-container `BUNDLE_GEMFILE` in a scratch dir (an
+  `eval_gemfile` wrapper around the repo Gemfile, so the Gemfile and its
+  `gemspec` stay where they are), so the lockfile one minor's Bundler
+  writes is never read back by the next minor's differently-versioned
+  Bundler. The committed lock is reused only when its `BUNDLED WITH`
+  matches the image's Bundler exactly — otherwise the cell resolves from
+  the Gemfile, because Bundler self-switches to a differing locked
+  version and Bundler 2.5.x dies on `Pathname::SEPARATOR_PAT` under
+  Ruby >= 3.4 (the yeptris-ruby#516 crash). No Bundler version is ever
+  installed by hand. A repo without a Gemfile builds with default gems
+  (`rake`, no `bundle exec`).
+- containers are entered with `/bin/sh` through
+  `scripts/native_sh_bootstrap.sh`, which installs bash where the image
+  has none (alpine) and re-execs the target script.
 
 ---
 
@@ -216,7 +232,14 @@ concurrency:
   group: release
   cancel-in-progress: false
 
-# the reusable workflow can only downgrade these
+# The caller owns the token permissions: the reusable workflow declares
+# none for its write jobs (a called workflow's job permissions are
+# validated statically against the caller's grant at startup), so a
+# publish caller must grant the union its write jobs need:
+#   contents: write      the bump commit + tag + the GitHub release
+#   id-token: write      RubyGems Trusted Publishing (OIDC)
+#   pull-requests: write the release-branch bump PR (protected default branch)
+#   actions: read        artifact access
 permissions:
   contents: write
   id-token: write
@@ -266,6 +289,11 @@ concurrency:
   group: release-dryrun-${{ github.ref }}
   cancel-in-progress: true
 
+# read-only is enough: `publish: false` skips every write step (no bump
+# commit, no tag, no push, no release) and the reusable workflow inherits
+# the caller's grant instead of requesting write for them — requesting
+# write in a called workflow fails the whole run at startup when the
+# caller grants read-only.
 permissions:
   contents: read
   actions: read

@@ -37,7 +37,10 @@ for minor in $MINORS; do
   if [ -n "$QEMU" ]; then
     run+=(--platform "$QEMU")
   fi
-  "${run[@]}" "$image" bash /work/.org-shared/.github/scripts/native_container.sh "$stage"
+  # alpine images ship no bash: every container enters through the sh
+  # bootstrap, which installs bash and re-execs the build script
+  "${run[@]}" "$image" sh /work/.org-shared/.github/scripts/native_sh_bootstrap.sh \
+    /work/.org-shared/.github/scripts/native_container.sh "$stage"
   stage="ext"
   echo "::endgroup::"
 done
