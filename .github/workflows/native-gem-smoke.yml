@@ -1,0 +1,225 @@
+# native-gem-smoke — the post-publish smoke reusable workflow.
+#
+# A reusable workflow CANNOT be triggered by workflow_run, so each gem
+# repo carries a thin gem-smoke.yml caller that owns the trigger:
+#
+#   on:
+#     workflow_run:
+#       workflows: [release]
+#       types: [completed]
+#     workflow_dispatch:
+#       inputs:
+#         version: { type: string, required: false, default: '' }
+#
+#   jobs:
+#     smoke:
+#       if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+#       uses: leptris/.github/.github/workflows/native-gem-smoke.yml@main
+#       with:
+#         gem: <gem>
+#         version: ${{ inputs.version }}
+#       secrets: inherit
+#
+# (docs/ruby-native-release.md carries the full caller template.)
+#
+# Installs the PUBLISHED gem from rubygems.org — not the checkout — on
+# every platform the gem ships, under every ruby minor it claims
+# (lib/<gem>/supported.rb, the same SSOT the release reads), including
+# the emulated musl/qemu platforms, and round-trips it with the repo's
+# scripts/gem_smoke.rb.
+
+name: native-gem-smoke
+
+on:
+  workflow_call:
+    inputs:
+      gem:
+        description: 'Gem to smoke: leptris | yeptris | teptris'
+        required: true
+        type: string
+      version:
+        description: 'Published version to smoke (empty = latest on rubygems.org)'
+        required: false
+        default: ''
+        type: string
+      ref:
+        description: 'Caller repo commit (scripts/gem_smoke.rb); empty = the calling ref'
+        required: false
+        default: ''
+        type: string
+    secrets:
+      RELEASE_TOKEN:
+        required: false
+
+jobs:
+  # The smoke matrix comes from the gem repo's lib/<gem>/supported.rb —
+  # the same plan reader the release uses (one row per platform x
+  # minor: host runners for darwin/mingw, containers for linux).
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      smoke_matrix: ${{ steps.plan.outputs.smoke_matrix }}
+      toolchain_matrix: ${{ steps.plan.outputs.toolchain_matrix }}
+      minors_by_platform: ${{ steps.plan.outputs.minors_by_platform }}
+      toolchain_keys: ${{ steps.plan.outputs.toolchain_keys }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Read the SSOT and emit the smoke matrix
+        id: plan
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+        run: |
+          set -euo pipefail
+          ruby .org-shared/.github/scripts/native_plan.rb | tee -a "$GITHUB_OUTPUT"
+
+      - name: Resolve the published version to smoke
+        id: resolve
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+          WANT: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${WANT}"
+          if [ -z "$version" ] || [ "$version" = "null" ]; then
+            version="$(curl -fsSL "https://rubygems.org/api/v1/versions/${GEM}/latest.json" \
+              | sed -E 's/.*"version":"([^"]+)".*/\1/')"
+          fi
+          [ -n "$version" ] || { echo "::error::could not resolve the ${GEM} version to smoke"; exit 1; }
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "smoking ${GEM} ${version}"
+
+  resolve-toolchain:
+    needs: plan
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.toolchain.outputs.images }}
+    steps:
+      - name: Check out the shared org action at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - name: Resolve the container images from Docker Hub
+        id: toolchain
+        uses: ./.org-shared/.github/actions/native-toolchain
+        with:
+          spec: ${{ needs.plan.outputs.toolchain_matrix }}
+
+  # One row per (platform, minor): install the published platform gem
+  # and round-trip it.
+  smoke:
+    name: smoke (${{ matrix.platform }} ruby ${{ matrix.minor }})
+    needs: [plan, resolve-toolchain]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.smoke_matrix) }}
+    env:
+      GEM: ${{ inputs.gem }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      PLATFORM: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      # ---- host rows: setup-ruby the matrix minor, install, smoke ----
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind == 'host'
+        with:
+          ruby-version: ${{ matrix.minor }}
+          bundler-cache: false
+
+      - name: Install the published gem and round-trip (host)
+        if: matrix.kind == 'host'
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_registry_smoke.sh
+
+      # ---- container rows: docker (qemu where emulated) + install ----
+      - name: Ensure binfmt handlers
+        if: matrix.kind == 'container' && matrix.qemu != ''
+        shell: bash
+        run: docker run --privileged --rm tonistiigi/binfmt --install arm,ppc64le,s390x,riscv64
+
+      - name: Install the published gem and round-trip (container)
+        if: matrix.kind == 'container'
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ needs.resolve-toolchain.outputs.images }}
+          TOOLCHAIN_KEY: ${{ matrix.toolchain_key }}
+          MINOR: ${{ matrix.minor }}
+          QEMU: ${{ matrix.qemu }}
+        run: |
+          set -euo pipefail
+          image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$TOOLCHAIN_KEY" --arg m "$MINOR" '.[$k][$m] // empty')"
+          [ -n "$image" ] || { echo "::error::no toolchain image for ${PLATFORM} ruby ${MINOR}"; exit 1; }
+          run=(docker run --rm -v "$PWD:/work" -w /work
+               -e GEM -e VERSION -e PLATFORM -e IN_CONTAINER=1)
+          if [ -n "$QEMU" ]; then
+            run+=(--platform "$QEMU")
+          fi
+          "${run[@]}" "$image" bash /work/.org-shared/.github/scripts/native_registry_smoke.sh
+
+  # The published ruby-platform source gem: compiles the engine at
+  # install, so the smoke runs on a runner with a current cmake.
+  smoke-source:
+    name: smoke (ruby platform source gem)
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GEM: ${{ inputs.gem }}
+      VERSION: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: false
+
+      - name: Install the published source gem and round-trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build
+          for attempt in 1 2 3 4 5 6; do
+            if gem install "$GEM" --version "$VERSION" --no-document; then break; fi
+            if [ "$attempt" = "6" ]; then exit 1; fi
+            sleep 25
+          done
+          ruby scripts/gem_smoke.rb

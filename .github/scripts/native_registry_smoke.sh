@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# native_registry_smoke.sh — install the PUBLISHED gem from rubygems.org
+# on this platform/ruby and round-trip it (the post-publish smoke). Runs
+# on a host runner or inside a container; the workspace must be the
+# calling repo checkout so scripts/gem_smoke.rb is reachable.
+#
+# env: GEM; VERSION (empty = latest), PLATFORM (empty = host default),
+#      IN_CONTAINER (1 inside a container image)
+set -euo pipefail
+
+GEM="${GEM:?GEM is required}"
+VERSION="${VERSION:-}"
+PLATFORM="${PLATFORM:-}"
+IN_CONTAINER="${IN_CONTAINER:-0}"
+
+if [ -z "$VERSION" ]; then
+  VERSION="$(curl -fsSL "https://rubygems.org/api/v1/versions/${GEM}/latest.json" \
+    | sed -E 's/.*"version":"([^"]+)".*/\1/')"
+  [ -n "$VERSION" ] || { echo "::error::could not resolve the latest ${GEM} version"; exit 1; }
+fi
+echo "smoking ${GEM} ${VERSION} (platform '${PLATFORM:-host}', ruby ${RUBY_VERSION:-?})"
+
+# a leg whose base image is a plain distro (no official ruby image)
+if [ "$IN_CONTAINER" = "1" ] && ! command -v gem >/dev/null 2>&1; then
+  apt-get update -qq >/dev/null
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ruby-full >/dev/null
+fi
+
+retry() {
+  local attempt
+  for attempt in 1 2 3 4 5 6; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$attempt" = "6" ]; then
+      return 1
+    fi
+    # latest.json can lead the installable index by a minute or two
+    # right after a release — retry through the propagation
+    echo "attempt ${attempt} failed; retrying"
+    sleep 25
+  done
+}
+
+case "$PLATFORM" in
+  *musl)
+    # rubygems resolution on musl can fall through to the glibc gem —
+    # fetch the musl gem file and install it locally, which bypasses
+    # matching entirely
+    retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
+    gem install "./${GEM}-${VERSION}-${PLATFORM}.gem" --local --no-document
+    ;;
+  "")
+    retry gem install "$GEM" --version "$VERSION" --no-document
+    ;;
+  *)
+    retry gem install "$GEM" --version "$VERSION" --platform "$PLATFORM" --no-document
+    # a platform leg MUST resolve the platform gem: a just-pushed
+    # platform file can lag the resolver index (rubygems falls back to
+    # the pure gem silently). The check is the filesystem — the unpack
+    # dir carries the platform suffix.
+    gem_home="$(gem env home 2>/dev/null || gem env gemdir)"
+    if ! ls -d "${gem_home}"/gems/"${GEM}"-*-"${PLATFORM}" >/dev/null 2>&1; then
+      echo "::error::resolved gem is not the ${PLATFORM} platform gem (index lag?)"
+      ls -d "${gem_home}"/gems/"${GEM}"-* || true
+      exit 1
+    fi
+    ;;
+esac
+
+ruby scripts/gem_smoke.rb
