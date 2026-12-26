@@ -189,7 +189,9 @@ jobs:
           if [ -n "$QEMU" ]; then
             run+=(--platform "$QEMU")
           fi
-          "${run[@]}" "$image" bash /work/.org-shared/.github/scripts/native_registry_smoke.sh
+          # alpine images ship no bash: enter through the sh bootstrap
+          "${run[@]}" "$image" sh /work/.org-shared/.github/scripts/native_sh_bootstrap.sh \
+            /work/.org-shared/.github/scripts/native_registry_smoke.sh
 
   # The published ruby-platform source gem: compiles the engine at
   # install, so the smoke runs on a runner with a current cmake.

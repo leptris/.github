@@ -39,8 +39,10 @@ verify_platform() {
       exit 1
     fi
     echo "::group::verify ${plat} under ruby ${minor} (${image})"
+    # alpine images ship no bash: enter through the sh bootstrap
     docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT \
-      "$image" bash /w/.org-shared/.github/scripts/native_container_verify.sh "$gemfile"
+      "$image" sh /w/.org-shared/.github/scripts/native_sh_bootstrap.sh \
+      /w/.org-shared/.github/scripts/native_container_verify.sh "$gemfile"
     echo "::endgroup::"
   done
 }
@@ -60,7 +62,8 @@ image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$gnu_key" --arg m "$first_min
 if [ -n "$image" ]; then
   echo "::group::verify source gem under ruby ${first_minor} (${image})"
   docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT \
-    "$image" bash /w/.org-shared/.github/scripts/native_container_verify.sh "$srcgem"
+    "$image" sh /w/.org-shared/.github/scripts/native_sh_bootstrap.sh \
+    /w/.org-shared/.github/scripts/native_container_verify.sh "$srcgem"
   echo "::endgroup::"
 else
   echo "::warning::no gnu toolchain image for ruby ${first_minor} — source gem container verify skipped"

@@ -33,6 +33,13 @@
 # needs the org-shared scripts/actions checks leptris/.github out at the
 # SAME pin via the job context (job.workflow_repository /
 # job.workflow_sha). No floating @main action refs anywhere.
+#
+# PERMISSIONS: the write jobs (bump, publish) declare none and inherit the
+# caller's grant — a called workflow's job permissions are validated
+# statically against the caller's at startup, so requesting write there
+# would fail every read-only dry-run caller with startup_failure. A
+# publish caller grants contents/id-token/pull-requests write (see
+# docs/ruby-native-release.md); a dry-run caller grants read-only.
 
 name: native-gem-release
 
@@ -94,12 +101,19 @@ jobs:
   # the tag points at that commit — main's version.rb never lags a
   # release. Empty next_version = the bump is already merged by hand:
   # tag the default-branch head and build from it.
+  #
+  # Permissions are INHERITED from the caller, never declared here: a
+  # called workflow's job permissions are validated statically against
+  # the caller's grant at startup, so a `publish: false` caller that
+  # grants read-only would fail the whole run with startup_failure
+  # ("the nested job 'bump' is requesting 'contents: write', but is only
+  # allowed 'contents: read'" — yeptris-ruby#516). A publish caller
+  # grants the union its write jobs need (docs/ruby-native-release.md);
+  # a dry-run caller grants read-only, and this job's write steps are
+  # skipped by `publish: false` anyway.
   # ------------------------------------------------------------------
   bump:
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
     outputs:
       sha: ${{ steps.release.outputs.sha }}
       version: ${{ steps.version.outputs.version }}
@@ -874,7 +888,10 @@ jobs:
   # passed. Gates: Ruby-source parity, then the completeness gate
   # derived from the plan outputs (every platform + every declared
   # minor), then the idempotent gem push loop, then `gh release create
-  # --generate-notes` with the gem assets.
+  # --generate-notes` with the gem assets. Permissions are INHERITED from
+  # the caller (see the bump job): a publish caller grants contents:
+  # write (tag + GitHub release), id-token: write (RubyGems Trusted
+  # Publishing) and actions: read.
   # ------------------------------------------------------------------
   publish:
     name: publish
@@ -889,10 +906,6 @@ jobs:
       needs.verify-gems.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    permissions:
-      contents: write
-      id-token: write
-      actions: read
     outputs:
       published: ${{ steps.push.outputs.published }}
       release_url: ${{ steps.release.outputs.url }}
