@@ -1,0 +1,275 @@
+name: native-toolchain
+description: >-
+  Resolve the Docker image for every Ruby minor of a native-bundle build
+  cell: the newest stable ruby:<minor>-<family> Docker Hub tag, filtered
+  to a tag whose manifest list carries the requested architecture. Falls
+  back to the newest <minor>-rc-* tag ONLY while no stable tag exists for
+  that minor - the single 4.1 -> 4.1-rc-* fallback, which retires itself
+  the moment the official image publishes a stable tag for the minor.
+  Every native-gem-release build cell consumes the resolved image; no
+  workflow hand-writes a ruby:<minor>-<family> tag.
+
+  Used by the org reusable workflow in leptris/.github, which checks the
+  leptris/.github repository out at the workflow's own pin (the job
+  context's workflow repository and sha) and runs this action from there,
+  so callers never reference it at a floating ref.
+
+inputs:
+  minors:
+    description: >-
+      Space-separated Ruby minor list. Simple mode only; pass the plan
+      job's output - never inline a minor list in a workflow.
+    required: false
+    default: ''
+  family:
+    description: >-
+      Space-separated Docker family preference list, tried in order for
+      each minor (e.g. "bullseye bookworm" - the first family that has a
+      tag for the minor wins). Simple mode only.
+    required: false
+    default: ''
+  arch:
+    description: >-
+      Optional Docker architecture the tag's manifest list must carry
+      (amd64, arm64, arm, ppc64le, s390x, riscv64). Required for a cell
+      that builds under qemu or on an emulated architecture. Simple mode
+      only.
+    required: false
+    default: ''
+  image:
+    description: >-
+      Optional explicit image for legs no official ruby image serves
+      (e.g. debian:trixie for riscv64 distro ruby). "{minor}" is
+      substituted per minor. When set, no Docker Hub lookup is done.
+      Simple mode only.
+    required: false
+    default: ''
+  repository:
+    description: Docker Hub repository to query
+    required: false
+    default: library/ruby
+  spec:
+    description: >-
+      JSON array of toolchain entries [{key, minors, family, arch, image}]
+      (the plan job's toolchain_matrix). Spec mode: every entry is
+      resolved and the images output is keyed by its key. When empty the
+      simple inputs (minors/family/arch/image) are resolved instead.
+    required: false
+    default: ''
+
+outputs:
+  images:
+    description: >-
+      JSON. Simple mode: {minor: "ruby:<tag>"}. Spec mode:
+      {key: {minor: "ruby:<tag>"}}.
+    value: ${{ steps.resolve.outputs.images }}
+  details:
+    description: >-
+      JSON describing how each image was chosen ({"source":
+      "stable"|"prerelease"|"explicit", "tag": ..., "family": ...}), same
+      shape as images.
+    value: ${{ steps.resolve.outputs.details }}
+
+runs:
+  using: composite
+  steps:
+    - id: resolve
+      shell: bash
+      env:
+        MINORS: ${{ inputs.minors }}
+        FAMILY: ${{ inputs.family }}
+        ARCH: ${{ inputs.arch }}
+        IMAGE: ${{ inputs.image }}
+        REPOSITORY: ${{ inputs.repository }}
+        SPEC: ${{ inputs.spec }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json
+        import os
+        import re
+        import sys
+        import time
+        import urllib.parse
+        import urllib.request
+
+        REPOSITORY = os.environ.get("REPOSITORY") or "library/ruby"
+        API = "https://hub.docker.com/v2/repositories/{}/tags"
+
+
+        def fetch(url, attempts=4):
+            last = None
+            for attempt in range(attempts):
+                try:
+                    req = urllib.request.Request(
+                        url, headers={"User-Agent": "leptris-native-toolchain"}
+                    )
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        return json.load(resp)
+                except Exception as exc:  # noqa: BLE001 - re-raised below
+                    last = exc
+                    time.sleep(2 * (attempt + 1))
+            raise SystemExit(f"native-toolchain: Docker Hub query failed: {url}: {last}")
+
+
+        def tags_for(query):
+            results = []
+            url = (
+                API.format(REPOSITORY)
+                + "?page_size=100&name="
+                + urllib.parse.quote(query)
+            )
+            pages = 0
+            while url and pages < 5:
+                data = fetch(url)
+                results.extend(data.get("results") or [])
+                url = data.get("next")
+                pages += 1
+            return results
+
+
+        def has_arch(entry, arch):
+            if not arch:
+                return True
+            for image in entry.get("images") or []:
+                if image.get("architecture") != arch:
+                    continue
+                # armv7 is the 32-bit ARM port the gems ship (arm-linux /
+                # arm-linux-musl); a v5/v6-only manifest is not the platform.
+                if arch == "arm" and image.get("variant") not in (None, "", "v7"):
+                    continue
+                return True
+            return False
+
+
+        def version_key(name):
+            version = name.split("-", 1)[0]
+            return tuple(int(part) for part in version.split(".") if part.isdigit())
+
+
+        def pick_stable(results, minor, family, arch):
+            alias = re.compile(r"^{}-{}$".format(re.escape(minor), re.escape(family)))
+            patch = re.compile(
+                r"^{}\.\d+-{}$".format(re.escape(minor), re.escape(family))
+            )
+            matches = [
+                r for r in results if alias.match(r.get("name", "")) and has_arch(r, arch)
+            ]
+            if matches:
+                return sorted(
+                    matches, key=lambda r: r.get("last_updated", ""), reverse=True
+                )[0]
+            matches = [
+                r for r in results if patch.match(r.get("name", "")) and has_arch(r, arch)
+            ]
+            if matches:
+                return sorted(
+                    matches,
+                    key=lambda r: (version_key(r["name"]), r.get("last_updated", "")),
+                    reverse=True,
+                )[0]
+            return None
+
+
+        def pick_prerelease(results, minor, family, arch):
+            # The single sanctioned fallback: <minor>-rc<N>-<family> (e.g.
+            # 4.1-rc-bookworm). It is only reached when NO stable tag exists
+            # for the minor in any preferred family, and stops being used by
+            # itself once a stable tag lands.
+            rx = re.compile(
+                r"^{}(?:\.\d+)*-rc\d*-{}$".format(re.escape(minor), re.escape(family))
+            )
+            matches = [
+                r for r in results if rx.match(r.get("name", "")) and has_arch(r, arch)
+            ]
+            if matches:
+                return sorted(
+                    matches,
+                    key=lambda r: (version_key(r["name"]), r.get("last_updated", "")),
+                    reverse=True,
+                )[0]
+            return None
+
+
+        def resolve_one(minors, families, arch, explicit_image):
+            images = {}
+            details = {}
+            for minor in minors:
+                resolved = None
+                for family in families:
+                    results = tags_for(f"{minor}-{family}")
+                    stable = pick_stable(results, minor, family, arch)
+                    if stable is not None:
+                        resolved = (
+                            f"ruby:{stable['name']}",
+                            {"source": "stable", "tag": stable["name"], "family": family},
+                        )
+                        break
+                    # The Docker Hub name= filter is a substring match, so
+                    # the rc fallback needs its own query: "4.1-bookworm"
+                    # is not a substring of "4.1-rc-bookworm".
+                    pre = pick_prerelease(
+                        tags_for(f"{minor}-rc"), minor, family, arch
+                    )
+                    if pre is not None:
+                        resolved = (
+                            f"ruby:{pre['name']}",
+                            {"source": "prerelease", "tag": pre["name"], "family": family},
+                        )
+                        break
+                if resolved is None and explicit_image:
+                    image = explicit_image.replace("{minor}", minor)
+                    resolved = (
+                        image,
+                        {"source": "explicit", "tag": image, "family": ""},
+                    )
+                if resolved is None:
+                    raise SystemExit(
+                        "native-toolchain: no ruby image for minor {} "
+                        "(families: {}; arch: {}): no stable {}-<family> tag, "
+                        "no {}-rc-* tag, no explicit image - add a family or "
+                        "a supported.rb minor entry".format(
+                            minor, " ".join(families) or "-", arch or "any", minor, minor
+                        )
+                    )
+                images[minor], details[minor] = resolved
+            return images, details
+
+
+        spec_raw = os.environ.get("SPEC", "").strip()
+        out_images = {}
+        out_details = {}
+        if spec_raw:
+            spec = json.loads(spec_raw)
+            if not isinstance(spec, list):
+                raise SystemExit("native-toolchain: spec must be a JSON array")
+            for entry in spec:
+                key = entry["key"]
+                raw_minors = entry.get("minors") or []
+                if isinstance(raw_minors, str):
+                    raw_minors = raw_minors.split()
+                families = entry.get("family") or ""
+                if isinstance(families, str):
+                    families = families.split()
+                images, details = resolve_one(
+                    raw_minors, families, entry.get("arch", ""), entry.get("image", "")
+                )
+                out_images[key] = images
+                out_details[key] = details
+        else:
+            minors = os.environ.get("MINORS", "").split()
+            families = os.environ.get("FAMILY", "").split()
+            if not minors:
+                raise SystemExit("native-toolchain: minors is empty (or pass spec)")
+            out_images, out_details = resolve_one(
+                minors,
+                families,
+                os.environ.get("ARCH", ""),
+                os.environ.get("IMAGE", ""),
+            )
+
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+            fh.write("images=" + json.dumps(out_images) + "\n")
+            fh.write("details=" + json.dumps(out_details) + "\n")
+        print("native-toolchain images: " + json.dumps(out_images))
+        PY

@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# native_verify_linux.sh — verify-gems linux-all cell: install + round
+# trip the assembled x86_64 gnu and musl platform gems under every minor
+# they claim, and the ruby-platform source gem, inside containers whose
+# images come from the resolve-toolchain output (the same images the
+# build cells used).
+#
+# env: GEM, VERSION, MINORS_BY_PLATFORM, TOOLCHAIN, TOOLCHAIN_KEYS
+set -euo pipefail
+
+GEM="${GEM:?GEM is required}"
+VERSION="${VERSION:-}"
+MINORS_BY_PLATFORM="${MINORS_BY_PLATFORM:?MINORS_BY_PLATFORM is required}"
+TOOLCHAIN="${TOOLCHAIN:?TOOLCHAIN (the resolve-toolchain images output) is required}"
+TOOLCHAIN_KEYS="${TOOLCHAIN_KEYS:?TOOLCHAIN_KEYS (the plan output) is required}"
+
+verify_platform() {
+  local plat="$1"
+  local minors key image gemfile
+  minors="$(printf '%s\n' "$MINORS_BY_PLATFORM" | tr ' ' '\n' | sed -n "s/^${plat}://p" | tr '_' ' ')"
+  if [ -z "$minors" ]; then
+    echo "${plat}: not in the plan — skipping its container verify"
+    return 0
+  fi
+  key="$(printf '%s' "$TOOLCHAIN_KEYS" | jq -r --arg p "$plat" '.[$p] // empty')"
+  if [ -z "$key" ]; then
+    echo "::error::no toolchain key for ${plat} in the plan output"
+    exit 1
+  fi
+  gemfile="$(find pkg -maxdepth 1 -name "${GEM}-*-${plat}.gem" 2>/dev/null | head -1 || true)"
+  if [ -z "$gemfile" ]; then
+    echo "::error::no packed gem for ${plat} to verify"
+    exit 1
+  fi
+  for minor in $minors; do
+    image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$key" --arg m "$minor" '.[$k][$m] // empty')"
+    if [ -z "$image" ]; then
+      echo "::error::no toolchain image for ${plat} ruby ${minor}"
+      exit 1
+    fi
+    echo "::group::verify ${plat} under ruby ${minor} (${image})"
+    docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT \
+      "$image" bash /w/.org-shared/.github/scripts/native_container_verify.sh "$gemfile"
+    echo "::endgroup::"
+  done
+}
+
+verify_platform "x86_64-linux-gnu"
+verify_platform "x86_64-linux-musl"
+
+# the ruby-platform source gem (file name carries no platform suffix)
+srcgem="$(find pkg -maxdepth 1 -name "${GEM}-[0-9]*.gem" 2>/dev/null | head -1 || true)"
+if [ -z "$srcgem" ]; then
+  echo "::error::no ruby-platform source gem in pkg/ to verify"
+  exit 1
+fi
+gnu_key="$(printf '%s' "$TOOLCHAIN_KEYS" | jq -r '."x86_64-linux-gnu" // empty')"
+first_minor="$(printf '%s\n' "$MINORS_BY_PLATFORM" | tr ' ' '\n' | sed -n 's/^x86_64-linux-gnu://p' | tr '_' '\n' | head -1)"
+image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$gnu_key" --arg m "$first_minor" '.[$k][$m] // empty')"
+if [ -n "$image" ]; then
+  echo "::group::verify source gem under ruby ${first_minor} (${image})"
+  docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT \
+    "$image" bash /w/.org-shared/.github/scripts/native_container_verify.sh "$srcgem"
+  echo "::endgroup::"
+else
+  echo "::warning::no gnu toolchain image for ruby ${first_minor} — source gem container verify skipped"
+fi

@@ -1,0 +1,998 @@
+# native-gem-release — the org-owned release train for the leptris ruby
+# bindings (leptris-ruby, yeptris-ruby, teptris-ruby).
+#
+# ONE call bumps, builds every platform cell, assembles + gates the
+# platform gems, verifies each assembled gem (install + round-trip), and
+# publishes through RubyGems Trusted Publishing plus a GitHub release
+# with the gem assets. `publish: false` is the dry run: the whole matrix
+# rehearses with no bump, no tag, no push, no release.
+#
+# The gem repo implements the contract in docs/ruby-native-release.md:
+#   lib/<gem>/supported.rb   the SSOT: minors_for(platform), minors_map,
+#                            platforms, glibc_floor_for(platform)
+#   rake compile             engine + the current ruby's extension
+#   rake native:ext          extension only (current ruby, built engine)
+#   rake gem:pack:<platform> pack a platform gem from staged natives
+#   rake gem:source          the ruby-platform source gem
+#   scripts/gem_smoke.rb     install + round-trip (optional gem_verify.rb)
+#
+# CONCURRENCY: a reusable workflow CANNOT declare workflow-level
+# concurrency (the call fails at parse time before any job runs). The
+# global release group lives in each repo's release.yml caller:
+#
+#   concurrency:
+#     group: release
+#     cancel-in-progress: false
+#
+# — ONE release at a time per repo (never a version-interpolated group:
+# that lets a duplicate race the in-flight publish), and a duplicate
+# QUEUES behind the running publish instead of cancelling it (half
+# published gems are worse than a queued release).
+#
+# PINNING: the caller references this workflow at a ref; every job that
+# needs the org-shared scripts/actions checks leptris/.github out at the
+# SAME pin via the job context (job.workflow_repository /
+# job.workflow_sha). No floating @main action refs anywhere.
+
+name: native-gem-release
+
+on:
+  workflow_call:
+    inputs:
+      gem:
+        description: 'Gem to release: leptris | yeptris | teptris'
+        required: true
+        type: string
+      engine_repo:
+        description: 'Engine repo the binding vendors, owner/name (e.g. leptris/leptris)'
+        required: true
+        type: string
+      engine_version:
+        description: 'Engine version the build pins (the gem repo Rakefile pin stays its default)'
+        required: true
+        type: string
+      next_version:
+        description: 'Version to release: x.y.z[.w] or major/minor/patch. Empty = current VERSION (tag + build only)'
+        required: false
+        default: ''
+        type: string
+      ref:
+        description: 'Commit to build (empty = the calling ref; publish runs build the default-branch bump commit)'
+        required: false
+        default: ''
+        type: string
+      publish:
+        description: 'false = dry run: no bump, no tag, no push, no GitHub release'
+        required: false
+        default: false
+        type: boolean
+    secrets:
+      RELEASE_TOKEN:
+        description: >-
+          Optional PAT with contents:write. Lets the bump PR's required checks
+          run (a GITHUB_TOKEN push never fires pull_request workflows) and lets
+          the bump land on a protected default branch.
+        required: false
+    outputs:
+      version:
+        description: 'The resolved release version'
+        value: ${{ jobs.bump.outputs.version }}
+      tag:
+        description: 'The release tag (v<version>)'
+        value: ${{ jobs.bump.outputs.tag }}
+      sha:
+        description: 'The release commit the gems were built from'
+        value: ${{ jobs.bump.outputs.sha }}
+      published:
+        description: '"true" when the gems were pushed to rubygems.org'
+        value: ${{ jobs.publish.outputs.published }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # ONE bump doctrine: the version lands on the DEFAULT branch (a push,
+  # or a release branch + PR merged when the branch is protected) and
+  # the tag points at that commit — main's version.rb never lags a
+  # release. Empty next_version = the bump is already merged by hand:
+  # tag the default-branch head and build from it.
+  # ------------------------------------------------------------------
+  bump:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      sha: ${{ steps.release.outputs.sha }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # publish runs ride the default branch (the bump lands there);
+          # dry runs ride the caller's ref (a PR sha)
+          ref: ${{ inputs.publish && (inputs.ref || github.event.repository.default_branch || github.ref) || inputs.ref || github.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Resolve the release version
+        id: version
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+          NEXT_VERSION: ${{ inputs.next_version }}
+          PUBLISH: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          version_file="lib/${GEM}/version.rb"
+          [ -f "$version_file" ] || version_file="lib/${GEM}.rb"
+          [ -f "$version_file" ] || { echo "::error::no version file (lib/${GEM}/version.rb or lib/${GEM}.rb)"; exit 1; }
+          current=$(ruby -e 'm = File.read(ARGV[0]).match(/VERSION\s*=\s*"([^"]+)"/); abort "no VERSION constant in #{ARGV[0]}" unless m; print m[1]' "$version_file")
+          input="${NEXT_VERSION}"
+          if [ -z "$input" ] || [ "$input" = "null" ]; then
+            candidate="$current"
+          elif [[ "$input" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            candidate="$input"
+          elif [[ "$input" =~ ^(major|minor|patch)$ ]]; then
+            # the lockstep scheme {engine-semver}.{binding-patch}: a
+            # relative patch bump moves the BINDING (fourth) segment
+            IFS=. read -r ma mi pa qu <<< "$current"
+            qu="${qu:-0}"
+            case "$input" in
+              major) ma=$((ma + 1)); mi=0; pa=0; qu=0 ;;
+              minor) mi=$((mi + 1)); pa=0; qu=0 ;;
+              patch) qu=$((qu + 1)) ;;
+            esac
+            candidate="${ma}.${mi}.${pa}.${qu}"
+          else
+            echo "::error::next_version must be x.y.z[.w] or major/minor/patch, got '${input}'"
+            exit 1
+          fi
+          if [ "$PUBLISH" != "true" ]; then
+            echo "dry run (publish: false): no bump, no tag, no publish — rehearsing the matrix at VERSION ${current}"
+            if [ -n "$input" ] && [ "$input" != "null" ]; then
+              echo "  next_version ${input} -> ${candidate} validated but NOT applied on a dry run"
+            fi
+            target="$current"
+            bump="none"
+          elif [ "$candidate" = "$current" ]; then
+            echo "no version change: the bump is already merged — tagging + building VERSION ${current}"
+            target="$current"
+            bump="none"
+          else
+            echo "bumping VERSION ${current} -> ${candidate}"
+            target="$candidate"
+            bump="bump"
+          fi
+          {
+            echo "version=${target}"
+            echo "tag=v${target}"
+            echo "file=${version_file}"
+            echo "bump=${bump}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Commit the version bump
+        if: steps.version.outputs.bump == 'bump'
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+          VERSION_FILE: ${{ steps.version.outputs.file }}
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ruby -e '
+            file, version = ARGV
+            src = File.read(file)
+            patched = src.sub(/VERSION\s*=\s*"[^"]+"/, %(VERSION = "#{version}"))
+            abort "bump did not take in #{file}" if patched == src
+            File.write(file, patched)
+          ' "$VERSION_FILE" "$NEW_VERSION"
+          # the platform-native automation identity (github-actions bot)
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$VERSION_FILE"
+          git commit -m "Bump ${GEM} to ${NEW_VERSION}"
+
+      - name: Land the bump on the default branch + tag
+        id: release
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GEM: ${{ inputs.gem }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch || 'main' }}
+          NEW_VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          if [ "${{ steps.version.outputs.bump }}" = "bump" ]; then
+            if git push origin "HEAD:refs/heads/${DEFAULT_BRANCH}"; then
+              echo "bump pushed to ${DEFAULT_BRANCH}"
+            else
+              # the default branch is protected: ride a release branch +
+              # PR, wait for the required checks, merge, and build from
+              # the merge commit. With GITHUB_TOKEN the PR's
+              # pull_request checks do not fire (anti-recursion) — set
+              # secrets.RELEASE_TOKEN (contents:write PAT) so they do.
+              branch="release/v${NEW_VERSION}"
+              git push origin "HEAD:refs/heads/${branch}"
+              pr="$(gh pr create --head "$branch" --base "$DEFAULT_BRANCH" \
+                --title "Bump ${GEM} to ${NEW_VERSION}" \
+                --body "Automated version bump for the ${NEW_VERSION} release (native-gem-release).")"
+              echo "release PR: ${pr}"
+              merged=""
+              for _ in $(seq 1 60); do
+                state="$(gh pr view "$pr" --json mergeStateStatus --jq .mergeStateStatus)"
+                case "$state" in
+                  CLEAN)
+                    gh pr merge "$pr" --rebase --delete-branch
+                    merged=1
+                    break
+                    ;;
+                  BLOCKED | UNKNOWN | UNSTABLE | BEHIND)
+                    echo "release PR state: ${state} — waiting"
+                    sleep 30
+                    ;;
+                  *)
+                    echo "::error::release PR state ${state}"
+                    exit 1
+                    ;;
+                esac
+              done
+              if [ -z "$merged" ]; then
+                echo "::error::release PR did not become mergeable in 30 minutes (protected branch + no checks firing — pass secrets.RELEASE_TOKEN)"
+                exit 1
+              fi
+              git fetch origin "${DEFAULT_BRANCH}" --quiet
+              sha="$(git rev-parse "origin/${DEFAULT_BRANCH}")"
+            fi
+          fi
+          # idempotent tag: a half-failed run can leave the tag behind
+          # while the gems never published — re-dispatching the same
+          # version must not die on it (gem push skips pushed gems)
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+            echo "::warning::tag ${TAG} already exists — continuing (idempotent publish)"
+          else
+            git tag "${TAG}" "$sha"
+            git push origin "refs/tags/${TAG}"
+          fi
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # The SSOT plan: the minors, the per-platform minor map, the canonical
+  # platform list and the glibc floors come from lib/<gem>/supported.rb
+  # in the gem repo — no workflow inlines any of them. Every matrix and
+  # every gate below consumes a plan output.
+  # ------------------------------------------------------------------
+  plan:
+    needs: bump
+    if: always() && !cancelled() && needs.bump.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      minors_default: ${{ steps.plan.outputs.minors_default }}
+      minors_by_platform: ${{ steps.plan.outputs.minors_by_platform }}
+      platform_list: ${{ steps.plan.outputs.platform_list }}
+      floors: ${{ steps.plan.outputs.floors }}
+      toolchain_matrix: ${{ steps.plan.outputs.toolchain_matrix }}
+      toolchain_keys: ${{ steps.plan.outputs.toolchain_keys }}
+      native_matrix: ${{ steps.plan.outputs.native_matrix }}
+      musl_matrix: ${{ steps.plan.outputs.musl_matrix }}
+      qemu_matrix: ${{ steps.plan.outputs.qemu_matrix }}
+      assemble_matrix: ${{ steps.plan.outputs.assemble_matrix }}
+      verify_matrix: ${{ steps.plan.outputs.verify_matrix }}
+      has_native: ${{ steps.plan.outputs.has_native }}
+      has_musl: ${{ steps.plan.outputs.has_musl }}
+      has_qemu: ${{ steps.plan.outputs.has_qemu }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Read the SSOT and emit the plan
+        id: plan
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+        run: |
+          set -euo pipefail
+          ruby .org-shared/.github/scripts/native_plan.rb | tee -a "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # Run-time docker toolchain: the newest stable ruby:<minor>-<family>
+  # tag per (arch, family preference), with the single 4.1 -> 4.1-rc-*
+  # fallback that retires itself when stable tags land. Replaces the
+  # hand-written image mappings every cell used to carry.
+  # ------------------------------------------------------------------
+  resolve-toolchain:
+    needs: plan
+    if: always() && !cancelled() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      images: ${{ steps.toolchain.outputs.images }}
+      details: ${{ steps.toolchain.outputs.details }}
+    steps:
+      - name: Check out the shared org action at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - name: Resolve every cell's docker images from Docker Hub
+        id: toolchain
+        uses: ./.org-shared/.github/actions/native-toolchain
+        with:
+          spec: ${{ needs.plan.outputs.toolchain_matrix }}
+
+  # ------------------------------------------------------------------
+  # build-native: one cell per OS/platform (plan-generated matrix), the
+  # minors looped inside the cell. The engine compiles ONCE (the cell's
+  # first minor); each further minor builds only its extension against
+  # it. linux gnu cells build in a docker container pinned to the
+  # platform's glibc-floor family (a host-ruby build binds the runner's
+  # glibc, not the floor — leptris-ruby#2109); darwin and windows cells
+  # build on the runner. Per-minor natives upload as one artifact per
+  # platform.
+  # ------------------------------------------------------------------
+  build-native:
+    name: build-native (${{ matrix.platform }})
+    needs: [bump, plan, resolve-toolchain]
+    if: >-
+      always() && !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.resolve-toolchain.result == 'success' &&
+      needs.plan.outputs.has_native == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.native_matrix) }}
+    env:
+      ENGINE_VERSION: ${{ inputs.engine_version }}
+      ENGINE_REPO: ${{ inputs.engine_repo }}
+      BUNDLE_WITHOUT: benchmark
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      # ---- host cells: the engine + ext per minor via setup-ruby ----
+      - name: Pin the macOS deployment target
+        if: runner.os == 'macOS'
+        shell: bash
+        run: echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> "$GITHUB_ENV"
+
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker'
+        with:
+          ruby-version: ${{ matrix.first_minor }}
+          bundler-cache: false
+
+      - name: Engine + first-minor extension (ruby ${{ matrix.first_minor }})
+        if: matrix.kind != 'docker'
+        shell: bash
+        run: |
+          if bundle install --jobs 4 --retry 3; then
+            bundle exec rake compile
+          else
+            # a minor the lockfile's Bundler does not support (ruby 3.0 /
+            # x64-mingw32 cannot run a Bundler 4 lock): detached rake —
+            # the build task needs only default gems on that minor
+            echo "bundle install failed on ruby ${RUBY_VERSION} — detached Gemfile build"
+            BUNDLE_GEMFILE=/dev/null rake compile
+          fi
+
+      # Further minors: setup-ruby is an action and cannot be called from
+      # a bash loop, so each catalogue minor carries a static step pair,
+      # guarded by the plan's minor list. The plan asserts every minor of
+      # a host platform is in the catalogue (drift fails CI there). A
+      # Windows setup-ruby re-run can hit an msys EEXIST — degraded
+      # loudly, and the assemble completeness gate catches a missing
+      # minor before anything ships.
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.0') && matrix.first_minor != '3.0'
+        with:
+          ruby-version: '3.0'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Extension for ruby 3.0
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.0') && matrix.first_minor != '3.0'
+        shell: bash
+        run: rake native:ext
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.1') && matrix.first_minor != '3.1'
+        with:
+          ruby-version: '3.1'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Extension for ruby 3.1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.1') && matrix.first_minor != '3.1'
+        shell: bash
+        run: rake native:ext
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.2') && matrix.first_minor != '3.2'
+        with:
+          ruby-version: '3.2'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Extension for ruby 3.2
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.2') && matrix.first_minor != '3.2'
+        shell: bash
+        run: rake native:ext
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.3') && matrix.first_minor != '3.3'
+        with:
+          ruby-version: '3.3'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Extension for ruby 3.3
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.3') && matrix.first_minor != '3.3'
+        shell: bash
+        run: rake native:ext
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.4') && matrix.first_minor != '3.4'
+        with:
+          ruby-version: '3.4'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Extension for ruby 3.4
+        if: matrix.kind != 'docker' && contains(matrix.minors, '3.4') && matrix.first_minor != '3.4'
+        shell: bash
+        run: rake native:ext
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '4.0') && matrix.first_minor != '4.0'
+        with:
+          ruby-version: '4.0'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Extension for ruby 4.0
+        if: matrix.kind != 'docker' && contains(matrix.minors, '4.0') && matrix.first_minor != '4.0'
+        shell: bash
+        run: rake native:ext
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '4.1') && matrix.first_minor != '4.1'
+        with:
+          ruby-version: '4.1'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Extension for ruby 4.1
+        if: matrix.kind != 'docker' && contains(matrix.minors, '4.1') && matrix.first_minor != '4.1'
+        shell: bash
+        run: rake native:ext
+
+      - name: Upload the per-minor artifacts (host cell)
+        if: matrix.kind != 'docker'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-${{ matrix.platform }}
+          path: lib
+
+      # ---- docker cells: a container per minor from the toolchain ----
+      - name: Build every minor in its container (docker cell)
+        if: matrix.kind == 'docker'
+        shell: bash
+        env:
+          PLATFORMS: ${{ matrix.platform }}
+          MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+          TOOLCHAIN: ${{ needs.resolve-toolchain.outputs.images }}
+          TOOLCHAIN_KEY: ${{ matrix.toolchain_key }}
+          QEMU: ${{ matrix.qemu }}
+        run: bash .org-shared/.github/scripts/native_docker_cell.sh
+
+      - name: Upload the per-minor artifacts (docker cell)
+        if: matrix.kind == 'docker'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-${{ matrix.platform }}
+          path: lib
+
+  # ------------------------------------------------------------------
+  # build-musl: the native musl cells (x86_64 on ubuntu-latest, aarch64
+  # on the arm runner). Each minor builds in its ruby:<minor>-alpine
+  # container; the engine compiles once on the cell's first minor.
+  # ------------------------------------------------------------------
+  build-musl:
+    name: build-musl (${{ matrix.platform }})
+    needs: [bump, plan, resolve-toolchain]
+    if: >-
+      always() && !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.resolve-toolchain.result == 'success' &&
+      needs.plan.outputs.has_musl == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.musl_matrix) }}
+    env:
+      ENGINE_VERSION: ${{ inputs.engine_version }}
+      ENGINE_REPO: ${{ inputs.engine_repo }}
+      BUNDLE_WITHOUT: benchmark
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - name: Build every minor in its Alpine container
+        shell: bash
+        env:
+          PLATFORMS: ${{ matrix.platform }}
+          MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+          TOOLCHAIN: ${{ needs.resolve-toolchain.outputs.images }}
+          TOOLCHAIN_KEY: ${{ matrix.toolchain_key }}
+          QEMU: ${{ matrix.qemu }}
+        run: bash .org-shared/.github/scripts/native_docker_cell.sh
+
+      - name: Upload the per-minor artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-${{ matrix.platform }}
+          path: lib
+
+  # ------------------------------------------------------------------
+  # build-qemu: the emulated linux cells — armv7 gnu+musl, powerpc64le,
+  # s390x gnu+musl, riscv64. No hosted runner; binfmt emulation with the
+  # toolchain image per minor. PGO off is the repo's call inside
+  # native:ext (training under qemu costs minutes).
+  # ------------------------------------------------------------------
+  build-qemu:
+    name: build-qemu (${{ matrix.platform }})
+    needs: [bump, plan, resolve-toolchain]
+    if: >-
+      always() && !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.resolve-toolchain.result == 'success' &&
+      needs.plan.outputs.has_qemu == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.qemu_matrix) }}
+    env:
+      ENGINE_VERSION: ${{ inputs.engine_version }}
+      ENGINE_REPO: ${{ inputs.engine_repo }}
+      BUNDLE_WITHOUT: benchmark
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - name: Build every minor in its emulated container
+        shell: bash
+        env:
+          PLATFORMS: ${{ matrix.platform }}
+          MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+          TOOLCHAIN: ${{ needs.resolve-toolchain.outputs.images }}
+          TOOLCHAIN_KEY: ${{ matrix.toolchain_key }}
+          QEMU: ${{ matrix.qemu }}
+        run: bash .org-shared/.github/scripts/native_docker_cell.sh
+
+      - name: Upload the per-minor artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: ext-${{ matrix.platform }}
+          path: lib
+
+  # ------------------------------------------------------------------
+  # build-source: the ruby-platform source gem (the sdist: the engine +
+  # extension compile at install). Covers every platform the prebuilt
+  # gems do not, and is the artifact hosts without a native bundle
+  # resolve to.
+  # ------------------------------------------------------------------
+  build-source:
+    name: build-source (ruby platform)
+    needs: [bump, plan]
+    if: >-
+      always() && !cancelled() &&
+      needs.bump.result == 'success' &&
+      needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      ENGINE_VERSION: ${{ inputs.engine_version }}
+      ENGINE_REPO: ${{ inputs.engine_repo }}
+      BUNDLE_WITHOUT: benchmark
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - name: Pack the ruby-platform source gem
+        shell: bash
+        run: bundle exec rake gem:source
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-ruby-platform
+          path: pkg/*.gem
+
+  # ------------------------------------------------------------------
+  # assemble: per platform — restore a pristine lib/, overlay the staged
+  # per-minor natives, assert per-minor completeness from the plan,
+  # pack `rake gem:pack:<platform>`, and gate the packed gem's glibc
+  # floor (the plan's floors output). Produces pkg-<platform>.
+  # ------------------------------------------------------------------
+  assemble:
+    name: assemble (${{ matrix.platform }})
+    needs: [bump, plan, build-native, build-musl, build-qemu]
+    if: >-
+      always() && !cancelled() &&
+      needs.bump.result == 'success' &&
+      needs.plan.result == 'success' &&
+      (needs.plan.outputs.has_native != 'true' || needs.build-native.result == 'success') &&
+      (needs.plan.outputs.has_musl != 'true' || needs.build-musl.result == 'success') &&
+      (needs.plan.outputs.has_qemu != 'true' || needs.build-qemu.result == 'success')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.assemble_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          bundler-cache: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ext-${{ matrix.platform }}
+          path: ext-dl/${{ matrix.platform }}
+
+      - name: Assemble + gate the platform gem
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+          PLATFORM: ${{ matrix.platform }}
+          MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+          FLOORS: ${{ needs.plan.outputs.floors }}
+          ARTIFACT_DIR: ext-dl/${{ matrix.platform }}
+        run: bash .org-shared/.github/scripts/native_assemble.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pkg-${{ matrix.platform }}
+          path: pkg/*.gem
+
+  # ------------------------------------------------------------------
+  # verify-gems: the pre-publish gate. Install every assembled gem and
+  # round-trip it under every minor it claims — on darwin-arm,
+  # darwin-x64, windows-x64, windows-arm (host cells) and in linux
+  # containers (x86_64 gnu + musl per minor, plus the source gem), with
+  # the cross-variant Ruby-source parity gate (EOL-normalized).
+  # ------------------------------------------------------------------
+  verify-gems:
+    name: verify-gems (${{ matrix.kind }})
+    needs: [bump, plan, resolve-toolchain, build-source, assemble]
+    if: >-
+      always() && !cancelled() &&
+      needs.bump.result == 'success' &&
+      needs.plan.result == 'success' &&
+      needs.resolve-toolchain.result == 'success' &&
+      needs.build-source.result == 'success' &&
+      needs.assemble.result == 'success'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.verify_matrix) }}
+    env:
+      GEM: ${{ inputs.gem }}
+      PLATFORMS: ${{ matrix.platforms }}
+      MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          path: pkg
+          merge-multiple: true
+
+      - name: List the assembled gems
+        shell: bash
+        run: ls -la pkg/
+
+      # ---- linux-all: parity gate + container installs ----
+      - name: Verify Ruby-source parity across platform variants
+        if: matrix.kind == 'linux-all'
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_parity.sh
+
+      - name: Install + round-trip the linux gems and the source gem
+        if: matrix.kind == 'linux-all'
+        shell: bash
+        env:
+          VERSION: ${{ needs.bump.outputs.version }}
+          TOOLCHAIN: ${{ needs.resolve-toolchain.outputs.images }}
+          TOOLCHAIN_KEYS: ${{ needs.plan.outputs.toolchain_keys }}
+        run: bash .org-shared/.github/scripts/native_verify_linux.sh
+
+      # ---- host cells: install + round-trip per minor ----
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.0')
+        with:
+          ruby-version: '3.0'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Install + round-trip under ruby 3.0
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.0')
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_verify_host.sh 3.0
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.1')
+        with:
+          ruby-version: '3.1'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Install + round-trip under ruby 3.1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.1')
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_verify_host.sh 3.1
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.2')
+        with:
+          ruby-version: '3.2'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Install + round-trip under ruby 3.2
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.2')
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_verify_host.sh 3.2
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.3')
+        with:
+          ruby-version: '3.3'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Install + round-trip under ruby 3.3
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.3')
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_verify_host.sh 3.3
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.4')
+        with:
+          ruby-version: '3.4'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Install + round-trip under ruby 3.4
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.4')
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_verify_host.sh 3.4
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '4.0')
+        with:
+          ruby-version: '4.0'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Install + round-trip under ruby 4.0
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '4.0')
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_verify_host.sh 4.0
+      - uses: ruby/setup-ruby@v1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '4.1')
+        with:
+          ruby-version: '4.1'
+          bundler-cache: false
+        continue-on-error: ${{ runner.os == 'Windows' }}
+      - name: Install + round-trip under ruby 4.1
+        if: matrix.kind != 'linux-all' && contains(matrix.minors, '4.1')
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_verify_host.sh 4.1
+
+  # ------------------------------------------------------------------
+  # publish: RubyGems Trusted Publishing (OIDC) + the GitHub release.
+  # Runs only on a real publish (publish: true) after every verify cell
+  # passed. Gates: Ruby-source parity, then the completeness gate
+  # derived from the plan outputs (every platform + every declared
+  # minor), then the idempotent gem push loop, then `gh release create
+  # --generate-notes` with the gem assets.
+  # ------------------------------------------------------------------
+  publish:
+    name: publish
+    needs: [bump, plan, build-source, assemble, verify-gems]
+    if: >-
+      always() && !cancelled() &&
+      inputs.publish &&
+      needs.bump.result == 'success' &&
+      needs.plan.result == 'success' &&
+      needs.build-source.result == 'success' &&
+      needs.assemble.result == 'success' &&
+      needs.verify-gems.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      actions: read
+    outputs:
+      published: ${{ steps.push.outputs.published }}
+      release_url: ${{ steps.release.outputs.url }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          path: pkg
+          merge-multiple: true
+
+      - name: Ruby-source parity across platform variants
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_parity.sh
+
+      - name: Platform + per-minor completeness gate (derived from the plan)
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+          VERSION: ${{ needs.bump.outputs.version }}
+          PLATFORM_LIST: ${{ needs.plan.outputs.platform_list }}
+          MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+        run: bash .org-shared/.github/scripts/native_publish_gate.sh
+
+      - name: Configure RubyGems credentials (Trusted Publishing / OIDC)
+        # released tag v2.1.0 (all three trains pin the same tag)
+        uses: rubygems/configure-rubygems-credentials@v2.1.0
+
+      - name: Publish to rubygems.org (idempotent)
+        id: push
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s globstar nullglob
+          published=false
+          for gem in pkg/**/*.gem; do
+            [ -f "$gem" ] || continue
+            echo "Pushing ${gem}..."
+            if ! output=$(gem push -V "$gem" 2>&1); then
+              case "$output" in
+                *"Repushing of gem versions is not allowed"* | *"already pushed"* | *"is taken"*)
+                  echo "::warning::${gem} already published; skipping (idempotent)"
+                  published=true
+                  ;;
+                # a push that died mid-flight on a rubygems server error
+                # wedges that version+platform slot ("did not finish
+                # pushing") — a loud warning, not a dead train
+                *"did not finish pushing"*)
+                  echo "::warning::${gem} wedged mid-push on rubygems' side; ship it with the next patch cut"
+                  published=true
+                  ;;
+                *)
+                  echo "$output"
+                  exit 1
+                  ;;
+              esac
+            else
+              echo "$output"
+              published=true
+            fi
+          done
+          if [ "$published" != "true" ]; then
+            echo "::error::no gem was pushed"
+            exit 1
+          fi
+          echo "published=${published}" >> "$GITHUB_OUTPUT"
+
+      - name: GitHub release with the gem assets
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GEM: ${{ inputs.gem }}
+          VERSION: ${{ needs.bump.outputs.version }}
+          TAG: ${{ needs.bump.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release ${TAG} exists — attaching any missing assets"
+          else
+            gh release create "$TAG" --title "${GEM} ${VERSION}" --generate-notes
+          fi
+          shopt -s globstar nullglob
+          for gem in pkg/**/*.gem; do
+            [ -f "$gem" ] || continue
+            gh release upload "$TAG" "$gem" --clobber || echo "::warning::asset upload skipped for ${gem}"
+          done
+          echo "url=$(gh release view "$TAG" --json url --jq .url)" >> "$GITHUB_OUTPUT"

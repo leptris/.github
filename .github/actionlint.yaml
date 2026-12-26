@@ -1,0 +1,18 @@
+# actionlint configuration for the org-shared workflows.
+#
+# The reusable workflows pin the org-shared scripts/actions by checking
+# leptris/.github out at the workflow's own pin through GitHub's job
+# context (job.workflow_repository / job.workflow_sha /
+# job.workflow_file_path — documented in the Actions contexts reference).
+# actionlint 1.7.12's expression sema predates those properties and
+# reports them as unknown; the ignore entries silence exactly that
+# false positive for the shared workflow.
+paths:
+  .github/workflows/native-gem-release.yml:
+    ignore:
+      - 'property "workflow_repository" is not defined'
+      - 'property "workflow_sha" is not defined'
+  .github/workflows/native-gem-smoke.yml:
+    ignore:
+      - 'property "workflow_repository" is not defined'
+      - 'property "workflow_sha" is not defined'
