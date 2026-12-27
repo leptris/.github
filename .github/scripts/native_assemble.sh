@@ -31,13 +31,14 @@ git clean -fdq lib
 
 # 2. overlay the platform's staged per-minor natives. actions/upload-artifact
 # stores a single downloadable directory's CONTENTS at the artifact root
-# (`path: lib` => `teptris/...`, no `lib/` prefix); accept both layouts.
-if [ -d "${ARTIFACT_DIR}/lib/teptris" ]; then
+# (`path: lib` => `<gem>/...`, no `lib/` prefix); accept both layouts for
+# every caller — the gem directory is ${GEM}, never a literal.
+if [ -d "${ARTIFACT_DIR}/lib/${GEM}" ]; then
   SRC="${ARTIFACT_DIR}/lib"
-elif [ -d "${ARTIFACT_DIR}/teptris" ]; then
+elif [ -d "${ARTIFACT_DIR}/${GEM}" ]; then
   SRC="${ARTIFACT_DIR}"
 else
-  echo "::error::ext artifact for ${PLATFORM} carries no lib/teptris directory"
+  echo "::error::ext artifact for ${PLATFORM} carries no lib/${GEM} directory"
   find "$ARTIFACT_DIR" -maxdepth 4 -print | head -40
   exit 1
 fi
