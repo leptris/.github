@@ -21,6 +21,15 @@ contract in this document. The ruby precedent is
 `docs/ruby-native-release.md` (same shape: one SSOT, a `plan` job, a
 `publish: false` dry run, a separate smoke reusable workflow).
 
+The engine-surface parity gate (leptris/.github#10) is the companion
+contract — `.github/workflows/binding-surface-parity.yml` +
+`.github/scripts/binding_surface_parity.py`, documented in
+`docs/binding-surface-parity.md`. Every binding (all twelve, ruby
+included) carries one caller (its §4); it compares the engine headers'
+export macro declarations (`LEPTRIS_API` / `YEPTRIS_API` /
+`TEPTRIS_API`) with the binding's low-level declaration source and
+reports the per-binding parity table + fast-path coverage.
+
 ---
 
 ## 1. `leptris-runtime.toml` — the single source of truth
@@ -728,6 +737,8 @@ Common to all nine:
    add the dry-run and smoke callers.
 4. Re-register the registry trusted publisher for the CALLER workflow
    filename (§4) and create the `pypi` environment where used.
+5. Add the engine-surface parity caller (`docs/binding-surface-parity.md`
+   §4), pinned to this repo's engine pin; start `report_only: true`.
 
 Python-specific: one cibuildwheel (`v4.3.5`); `scripts/make-sdist.sh`
 + install-from-tarball self-test; `scripts/cibw_env.sh` carrying the
