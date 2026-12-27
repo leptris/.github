@@ -29,13 +29,19 @@ ARTIFACT_DIR="${ARTIFACT_DIR:?ARTIFACT_DIR (the downloaded ext artifact) is requ
 git checkout -- lib
 git clean -fdq lib
 
-# 2. overlay the platform's staged per-minor natives
-if [ ! -d "${ARTIFACT_DIR}/lib" ]; then
-  echo "::error::ext artifact for ${PLATFORM} carries no lib/ directory"
+# 2. overlay the platform's staged per-minor natives. actions/upload-artifact
+# stores a single downloadable directory's CONTENTS at the artifact root
+# (`path: lib` => `teptris/...`, no `lib/` prefix); accept both layouts.
+if [ -d "${ARTIFACT_DIR}/lib/teptris" ]; then
+  SRC="${ARTIFACT_DIR}/lib"
+elif [ -d "${ARTIFACT_DIR}/teptris" ]; then
+  SRC="${ARTIFACT_DIR}"
+else
+  echo "::error::ext artifact for ${PLATFORM} carries no lib/teptris directory"
   find "$ARTIFACT_DIR" -maxdepth 4 -print | head -40
   exit 1
 fi
-cp -R "${ARTIFACT_DIR}/lib/." lib/
+cp -R "${SRC}/." lib/
 
 # 3. per-minor completeness from the plan output (never an inline list)
 minors="$(printf '%s\n' "$MINORS_BY_PLATFORM" | tr ' ' '\n' | sed -n "s/^${PLATFORM}://p" | tr '_' ' ')"
