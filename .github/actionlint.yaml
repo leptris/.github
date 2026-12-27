@@ -8,6 +8,10 @@
 # reports them as unknown; the ignore entries silence exactly that
 # false positive for the shared workflow.
 paths:
+  .github/workflows/binding-surface-parity.yml:
+    ignore:
+      - 'property "workflow_repository" is not defined'
+      - 'property "workflow_sha" is not defined'
   .github/workflows/native-gem-release.yml:
     ignore:
       - 'property "workflow_repository" is not defined'

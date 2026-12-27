@@ -1,0 +1,232 @@
+# binding-surface-parity — the org-level engine-surface parity gate for
+# every leptris binding (leptris/.github#10).
+#
+# The engine's public headers are the ONE contract: every function they
+# mark with the family export macro (LEPTRIS_API / YEPTRIS_API /
+# TEPTRIS_API) is a symbol every binding has to reach. Each binding
+# hand-maintains its own low-level declaration of that surface, so the
+# parity check compares the two and reports, per binding:
+#
+#   exported   the engine headers' export-macro declarations
+#   declared   the binding's low-level declarations (ruby attach_function
+#              list, cffi cdef / ctypes argtypes, rust extern "C", or
+#              the engine calls a C shim makes)
+#   missing    exported but not declared                  -> gate failure
+#   stale      declared but not exported                  -> gate failure
+#   arity      both declare it, different parameter counts -> gate failure
+#   fast-path  the symbols the binding's direct-ABI face reaches (ruby
+#              native.c dlsym table, py accel bind list, wasm shim, rust
+#              safe wrappers) — report-only
+#
+# The engine repository, the header globs and the binding's declaration
+# sources all come from the script's table (--print-engine /
+# binding_surface_parity.py): nothing about a family is inlined here.
+#
+# CALLER CONTRACT (docs/binding-surface-parity.md):
+#   A thin caller in the binding repo owns the trigger; this workflow
+#   owns the check:
+#
+#   on:
+#     pull_request:
+#     push:
+#       branches: [main]
+#     workflow_dispatch:
+#
+#   permissions:
+#     contents: read
+#
+#   jobs:
+#     parity:
+#       permissions:
+#         contents: read
+#       uses: leptris/.github/.github/workflows/binding-surface-parity.yml@main
+#       with:
+#         binding: leptris-py           # the BINDINGS row for this repo
+#         engine_ref: v1.10.18          # the SSOT engine pin (engine_version)
+#         report_only: true             # false once the baseline is recorded
+#         baseline: .github/binding-surface-baseline.json
+#
+#   `binding` selects the row in binding_surface_parity.py (the engine
+#   repo, the header globs, the declaration sources and the fast-path
+#   faces). `engine_ref` is the engine tag the binding pins (leptris-py/
+#   -rs/-ts: leptris-runtime.toml engine_version -> vX.Y.Z; ruby: the
+#   Rakefile engine pin) — empty compares against the engine default
+#   branch, which is the "new engine symbol landed, is the binding
+#   ready?" check. `report_only: true` (the default) is the coverage
+#   report landing; `false` is the gate, failing on any missing / stale /
+#   arity drift not recorded in the baseline JSON (a baseline entry
+#   that no longer applies fails too — the ratchet only tightens).
+#
+# The job writes the table + per-binding detail to the step summary
+# (GITHUB_STEP_SUMMARY) and uploads parity-report.txt / .json as an
+# artifact (kept even when the gate fails).
+#
+# Permissions: read-only — this workflow only checks out and compares.
+
+name: binding-surface-parity
+
+on:
+  workflow_call:
+    inputs:
+      binding:
+        description: 'Binding repo name from the parity table (leptris-ruby, leptris-py, leptris-ts, leptris-rs, yeptris-*, teptris-*)'
+        required: true
+        type: string
+      engine_ref:
+        description: 'Engine ref (tag/branch/SHA) to compare against; empty = the engine default branch'
+        required: false
+        default: ''
+        type: string
+      binding_ref:
+        description: 'Binding ref to check; empty = the calling sha (workflow_call) or the default branch (workflow_dispatch)'
+        required: false
+        default: ''
+        type: string
+      binding_repo:
+        description: 'owner/name of the binding repository; empty = the calling repository'
+        required: false
+        default: ''
+        type: string
+      report_only:
+        description: 'true = coverage report, never fail; false = the gate'
+        required: false
+        default: true
+        type: boolean
+      baseline:
+        description: 'Path in the binding repo to the recorded-gap baseline JSON (empty = none)'
+        required: false
+        default: ''
+        type: string
+  workflow_dispatch:
+    inputs:
+      binding:
+        description: 'Binding repo name from the parity table (leptris-ruby, leptris-py, ...)'
+        required: true
+        type: string
+      engine_ref:
+        description: 'Engine ref (tag/branch/SHA) to compare against; empty = the engine default branch'
+        required: false
+        default: ''
+        type: string
+      binding_ref:
+        description: 'Binding ref to check; empty = the binding repository default branch'
+        required: false
+        default: ''
+        type: string
+      binding_repo:
+        description: 'owner/name of the binding repository (required for a manual run)'
+        required: false
+        default: ''
+        type: string
+      report_only:
+        description: 'true = coverage report, never fail; false = the gate'
+        required: false
+        default: true
+        type: boolean
+      baseline:
+        description: 'Path in the binding repo to the recorded-gap baseline JSON (empty = none)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      # The binding repo is the calling repo on workflow_call; a manual
+      # run from leptris/.github names it through `binding_repo`.
+      - name: Resolve the binding checkout ref
+        id: refs
+        shell: bash
+        env:
+          BINDING_REF: ${{ inputs.binding_ref }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          ref="${BINDING_REF}"
+          if [ -z "${ref}" ] && [ "${EVENT}" != "workflow_dispatch" ]; then
+            ref="${GITHUB_SHA}"
+          fi
+          echo "binding_ref=${ref}" >> "$GITHUB_OUTPUT"
+          echo "binding repository: ${{ inputs.binding_repo || github.repository }}"
+          echo "binding ref: ${ref:-<default branch>}"
+
+      - name: Check out the binding repository
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ inputs.binding_repo || github.repository }}
+          ref: ${{ steps.refs.outputs.binding_ref }}
+          path: binding
+          persist-credentials: false
+
+      # The engine repo comes from the script's family table, not from a
+      # copy here (--print-engine).
+      - name: Resolve the engine repository for ${{ inputs.binding }}
+        id: engine
+        shell: bash
+        env:
+          BINDING: ${{ inputs.binding }}
+        run: |
+          set -euo pipefail
+          repo="$(python3 .org-shared/.github/scripts/binding_surface_parity.py \
+            --print-engine "${BINDING}")"
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+          echo "engine repository: ${repo}"
+
+      - name: Check out the engine headers
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.engine.outputs.repo }}
+          ref: ${{ inputs.engine_ref }}
+          path: engine
+          persist-credentials: false
+
+      - name: Run the engine-surface parity check
+        id: parity
+        shell: bash
+        env:
+          BINDING: ${{ inputs.binding }}
+          REPORT_ONLY: ${{ inputs.report_only }}
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -uo pipefail
+          args=(--binding "${BINDING}" --binding-root binding --engine-root engine
+                --report --json parity-report.json
+                --summary-file "${GITHUB_STEP_SUMMARY}")
+          if [ -n "${BASELINE}" ]; then
+            args+=(--baseline "binding/${BASELINE}")
+          fi
+          if [ "${REPORT_ONLY}" = "true" ]; then
+            args+=(--report-only)
+          fi
+          python3 .org-shared/.github/scripts/binding_surface_parity.py "${args[@]}" \
+            | tee parity-report.txt
+
+      - name: Upload the parity report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: binding-surface-parity-${{ inputs.binding }}
+          path: |
+            parity-report.txt
+            parity-report.json
+          if-no-files-found: ignore
+          retention-days: 14
