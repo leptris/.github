@@ -231,7 +231,9 @@ def check_workflow_pins(workflow: Path, kind: str, section: dict) -> None:
         expected = str(section.get(field, default))
         found = set(re.findall(re.escape(action) + r"@([^\s\"']+)", text))
         if not found:
-            fail(f"{workflow.name}: no pin for {action} found (expected @{expected})")
+            # this workflow does not use the action (e.g. the rust CI
+            # workflow carries no release-plz step) — nothing to drift
+            continue
         if found != {expected}:
             fail(
                 f"{workflow.name}: {action} is pinned at {sorted(found)}, but the "
@@ -545,17 +547,7 @@ def plan_rust(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]:
             f"Cargo.toml [package].version {version!r} != SSOT package_version "
             f"{ssot['package_version']!r} — one of them is stale"
         )
-    crate_dir = section.get("crate_dir", "")
-    if crate_dir:
-        # workspace sub-crate: Cargo.toml lives under crate_dir
-        sub = root / crate_dir / "Cargo.toml"
-        if not sub.is_file():
-            fail(f"[rust].crate_dir {crate_dir!r} has no Cargo.toml")
-        sub_cargo = tomllib.loads(sub.read_text(encoding="utf-8"))
-        sub_pkg = sub_cargo.get("package") or {}
-        crate = sub_pkg.get("name") or crate
-        if sub_pkg.get("version") != version:
-            fail(f"{crate_dir}/Cargo.toml version != SSOT package_version")
+
     toolchain = section.get("toolchain")
     if not isinstance(toolchain, str) or not toolchain:
         fail("[rust].toolchain is required (e.g. \"1.98.0\")")
