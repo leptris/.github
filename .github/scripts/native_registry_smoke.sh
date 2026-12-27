@@ -20,10 +20,23 @@ if [ -z "$VERSION" ]; then
 fi
 echo "smoking ${GEM} ${VERSION} (platform '${PLATFORM:-host}', ruby ${RUBY_VERSION:-?})"
 
-# a leg whose base image is a plain distro (no official ruby image)
-if [ "$IN_CONTAINER" = "1" ] && ! command -v gem >/dev/null 2>&1; then
-  apt-get update -qq >/dev/null
-  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ruby-full >/dev/null
+if [ "$IN_CONTAINER" = "1" ]; then
+  # a leg whose base image is a plain distro (no official ruby image)
+  if ! command -v gem >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ruby-full >/dev/null
+  fi
+  # a compiler for the runtime dependencies that build from source on
+  # newer rubies (ffi from 4.1 on: its prebuilt gems stop at < 4.1.dev;
+  # libffi includes <linux/limits.h>, hence linux-headers on alpine).
+  # The official ruby images already carry one; alpine and the plain
+  # distro bases do not — a user there needs it too.
+  if [ -f /etc/alpine-release ]; then
+    apk add --no-cache build-base linux-headers >/dev/null
+  elif ! command -v gcc >/dev/null 2>&1; then
+    apt-get update -qq >/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential >/dev/null
+  fi
 fi
 
 retry() {
