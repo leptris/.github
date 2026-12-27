@@ -1,0 +1,309 @@
+# rust-crate-release — the org-owned release train for the leptris rust
+# bindings (leptris-rs, yeptris-rs, teptris-rs).
+#
+# ONE release-plz flow shape, two phases:
+#   plan       reads the caller's leptris-runtime.toml SSOT, asserts the
+#              vendored engine snapshot pin equals the SSOT engine pin,
+#              requires release-plz.toml [workspace] publish = false, and
+#              ENFORCES THE PATCH-ONLY LAW against the most recent
+#              crates.io publish (leptris-rs version-guard.yml, shared
+#              here — a release PR proposing 1.11.0 fails in plan).
+#   release-pr release-plz opens/updates the release PR (publish only).
+#   release    rust-lang/crates-io-auth-action@v1 exchanges the OIDC
+#              token, the sparse-index existence check decides whether
+#              the publish is needed (idempotent — a re-dispatch is a
+#              no-op), the explicit `cargo publish --no-verify -p <crate>`
+#              uploads it, and release-plz `release` creates the tag
+#              (<crate>-v<version>, release-plz's workspace convention)
+#              and the GitHub release. `publish: false` is the dry run:
+#              plan only, no PR, no publish, no tag, no release.
+#
+# CALLER CONTRACT (docs/runtime-native-release.md):
+#   leptris-runtime.toml    the SSOT (engine pin, package_version,
+#                           [rust] toolchain, msrv, vendored_default, os)
+#   Cargo.toml              [package] name/version (version == SSOT)
+#   release-plz.toml        [workspace] publish = false (the shared
+#                           flow owns the guarded publish)
+#   vendor/<engine>/ENGINE_VERSION or vendor/<engine>/ENGINE_REF
+#                           (equal to the SSOT engine pin — drift fails)
+#   scripts/build_engine.sh (used by rust-crate-ci.yml) — not here
+#
+# CALLER PERMISSIONS: a publish caller grants contents: write (tag +
+# GitHub release + release PR), pull-requests: write (release PR) and
+# id-token: write (crates.io Trusted Publishing) and actions: read; a
+# dry-run caller grants read-only. Every write job below declares NO
+# permissions of its own and inherits the caller's grant (a called
+# workflow's job permissions are validated statically against the
+# caller's at startup; requesting write here would fail every read-only
+# dry-run caller with startup_failure, the yeptris-ruby#516 lesson).
+# The caller owns the workflow-level concurrency group:
+#
+#   concurrency:
+#     group: release
+#     cancel-in-progress: false
+#
+# TOKEN IDENTITY: GITHUB_TOKEN is `secrets.RELEASE_TOKEN || github.token`
+# — pass a PAT with contents+pull-requests write so the release PR's own
+# CI runs (a GITHUB_TOKEN push never fires pull_request workflows) and
+# the release branch can land on a protected main. Without the secret
+# the flow still works, with the documented anti-recursion caveat.
+#
+# NOTE on `cargo publish --no-verify`: the crate links a C engine at
+# link time (build.rs), so cargo's verification build cannot link on a
+# clean runner without a built engine; the shared CI (rust-crate-ci.yml)
+# tests the crate against the SSOT engine tag instead.
+
+name: rust-crate-release
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: 'false = dry run: plan only (the SSOT/pin checks and the patch-only guard still run)'
+        required: false
+        default: false
+        type: boolean
+      ref:
+        description: 'Commit to release (empty = the calling ref)'
+        required: false
+        default: ''
+        type: string
+    secrets:
+      RELEASE_TOKEN:
+        description: >-
+          Optional PAT (contents:write, pull-requests:write). Lets the release
+          PR's required checks run and land on a protected default branch.
+        required: false
+    outputs:
+      version:
+        description: 'The crate version (SSOT package_version)'
+        value: ${{ jobs.plan.outputs.package_version }}
+      tag:
+        description: 'The release tag (<crate>-v<version>)'
+        value: ${{ jobs.plan.outputs.tag }}
+      published:
+        description: '"true" when the crate version is on crates.io after the run'
+        value: ${{ jobs.release.outputs.published }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # plan: SSOT read + drift assertions + the shared PATCH-ONLY guard.
+  # Runs on dry runs too — this is the release-PR gate.
+  # ------------------------------------------------------------------
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package_name: ${{ steps.plan.outputs.package_name }}
+      package_version: ${{ steps.plan.outputs.package_version }}
+      engine_repo: ${{ steps.plan.outputs.engine_repo }}
+      engine_version: ${{ steps.plan.outputs.engine_version }}
+      engine_tag: ${{ steps.plan.outputs.engine_tag }}
+      tag: ${{ steps.plan.outputs.tag }}
+      rust_toolchain: ${{ steps.plan.outputs.rust_toolchain }}
+      rust_msrv: ${{ steps.plan.outputs.rust_msrv }}
+      rust_lib_path_env: ${{ steps.plan.outputs.rust_lib_path_env }}
+      rust_vendor_pin_file: ${{ steps.plan.outputs.rust_vendor_pin_file }}
+      rust_published_latest: ${{ steps.plan.outputs.rust_published_latest }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Read the SSOT, verify the vendored pin, enforce patch-only
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .org-shared/.github/scripts/runtime_plan.py --kind rust \
+            --workflow .org-shared/.github/workflows/rust-crate-release.yml \
+            | tee -a "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # release-pr: release-plz phase 1 — open/update the release PR
+  # (version bump + changelog + lockfile).
+  # ------------------------------------------------------------------
+  release-pr:
+    name: release-plz release-pr
+    needs: plan
+    if: >-
+      always() && !cancelled() &&
+      inputs.publish &&
+      needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Install the SSOT Rust toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.rust_toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+          rustc --version
+
+      - name: Open/update the release PR (release-plz release-pr)
+        uses: MarcoIeni/release-plz-action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+  # ------------------------------------------------------------------
+  # release: release-plz phase 2 — OIDC auth, sparse-index existence
+  # check, explicit guarded `cargo publish --no-verify`, then
+  # release-plz `release` for the tag + GitHub release.
+  # ------------------------------------------------------------------
+  release:
+    name: release (crates.io trusted publishing)
+    needs: [plan, release-pr]
+    if: >-
+      always() && !cancelled() &&
+      inputs.publish &&
+      needs.plan.result == 'success' &&
+      needs.release-pr.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      published: ${{ steps.published.outputs.published }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Install the SSOT Rust toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.rust_toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+          rustc --version
+
+      - name: Exchange the OIDC token for a crates.io publish token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Sparse-index existence check (idempotent publish)
+        id: index
+        shell: bash
+        env:
+          CRATE: ${{ needs.plan.outputs.package_name }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: |
+          set -euo pipefail
+          python3 - "$CRATE" "$VERSION" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import sys
+          import urllib.error
+          import urllib.request
+
+          crate, version, output_path = sys.argv[1:4]
+          name = crate.lower()
+          if len(name) == 1:
+              rel = f"1/{name}"
+          elif len(name) == 2:
+              rel = f"2/{name}"
+          elif len(name) == 3:
+              rel = f"3/{name[0]}/{name}"
+          else:
+              rel = f"{name[:2]}/{name[2:4]}/{name}"
+          url = f"https://index.crates.io/{rel}"
+          try:
+              with urllib.request.urlopen(url, timeout=30) as resp:
+                  body = resp.read().decode("utf-8")
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404:
+                  raise
+              body = ""
+          found = None
+          for line in body.splitlines():
+              line = line.strip()
+              if not line:
+                  continue
+              try:
+                  record = json.loads(line)
+              except ValueError:
+                  continue
+              if record.get("vers") == version:
+                  found = record
+          if found is not None and found.get("yanked"):
+              sys.exit(
+                  f"::error::{crate} {version} is yanked on crates.io — crates.io "
+                  "never re-accepts a yanked version; bump the version instead"
+              )
+          if found is not None:
+              print(f"{crate} {version} is already published on crates.io — idempotent skip")
+              needed = "false"
+          else:
+              print(f"{crate} {version} is not on crates.io — the publish will run")
+              needed = "true"
+          with open(output_path, "a", encoding="utf-8") as fh:
+              fh.write(f"needs_publish={needed}\n")
+          PY
+
+      - name: Publish the crate to crates.io (explicit, no-verify)
+        if: steps.index.outputs.needs_publish == 'true'
+        shell: bash
+        env:
+          CRATE: ${{ needs.plan.outputs.package_name }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -euo pipefail
+          [ -n "${CARGO_REGISTRY_TOKEN}" ] || {
+            echo "::error::crates-io-auth-action returned no token — register this repo + release workflow as a crates.io Trusted Publisher"
+            exit 1; }
+          cargo publish --no-verify -p "$CRATE" --token "$CARGO_REGISTRY_TOKEN"
+          echo "${CRATE} ${{ needs.plan.outputs.package_version }} published"
+
+      - name: release-plz release (tag + GitHub release)
+        uses: MarcoIeni/release-plz-action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - name: Record the published state
+        id: published
+        shell: bash
+        run: |
+          set -euo pipefail
+          # once we reach here the version is on crates.io (freshly
+          # published or already live before the run)
+          echo "published=true" >> "$GITHUB_OUTPUT"
