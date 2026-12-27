@@ -45,4 +45,4 @@ for minor in $MINORS; do
   echo "::endgroup::"
 done
 
-find lib -name 'native_*' -type f -print
+find lib -name '*native_*' -type f -print

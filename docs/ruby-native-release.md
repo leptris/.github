@@ -169,12 +169,20 @@ gem's internals beyond this surface):
 | `lib/<gem>/version.rb` | defines `<Module>::VERSION = "x.y.z[.w]"` (the bump job edits this file; a repo still carrying VERSION in `lib/<gem>.rb` is accepted, but the canonical home is `lib/<gem>/version.rb`). |
 
 Native artifact layout (the shared scripts rely on this): every
-per-minor native extension is named `native_<maj>_<min>.<ext>`
-(`native_3_3.so`, `native_4_0.bundle`, `native_3_4.dll`, …) somewhere
+per-minor native extension is named `<gem>_native_<maj>_<min>.<ext>`
+(`teptris_native_3_3.so`, `yeptris_native_4_0.bundle`, …) somewhere
 under `lib/` and produced into `lib/` so the `ext-<platform>` artifact
-(uploaded as the whole `lib/` tree) carries it. The per-minor
-completeness gate looks for `native_<maj>_<min>.*` under `lib/`; the
-`gem:pack` task must package it.
+(uploaded as the whole `lib/` tree) carries it. The gem prefix is part
+of the contract, not decoration: MRI derives the extension's `Init_`
+symbol from the file basename and opens every extension `RTLD_GLOBAL`,
+so the family's gems all shipping a bare `native_<maj>_<min>` exported
+ONE symbol name between them — on glibc the first-loaded gem's init
+answers for every later gem's `require`, which returns true while
+defining nothing (teptris-ruby#233). The per-minor completeness gates
+look for `<gem>_native_<maj>_<min>.*` **or** the legacy
+`native_<maj>_<min>.*` under `lib/` (a gem that has not renamed yet);
+the gem's own loader and `gem_verify.rb`/`gem_smoke.rb` gate the exact
+name that gem expects. The `gem:pack` task must package it.
 
 Environment the build jobs provide:
 

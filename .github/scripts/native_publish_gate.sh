@@ -42,8 +42,12 @@ for plat in $PLATFORM_LIST; do
   missing=""
   for minor in $minors; do
     flat="${minor/./_}"
-    if ! find /tmp/publish-gate -name "native_${flat}.*" | grep -q .; then
-      missing="${missing} native_${flat}"
+    # gem-namespaced (the post-#233 contract: the ext's Init symbol is
+    # derived from the basename, so a bare native_<min> collides with a
+    # sibling gem under RTLD_GLOBAL) or the legacy bare spelling for a
+    # gem that has not renamed yet
+    if ! find /tmp/publish-gate \( -name "${GEM}_native_${flat}.*" -o -name "native_${flat}.*" \) | grep -q .; then
+      missing="${missing} ${GEM}_native_${flat}"
     fi
   done
   if [ -n "$missing" ]; then
