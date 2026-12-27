@@ -50,8 +50,12 @@ verify_platform() {
 verify_platform "x86_64-linux-gnu"
 verify_platform "x86_64-linux-musl"
 
-# the ruby-platform source gem (file name carries no platform suffix)
-srcgem="$(find pkg -maxdepth 1 -name "${GEM}-[0-9]*.gem" 2>/dev/null | head -1 || true)"
+# the ruby-platform source gem: "<gem>-<digits and dots>.gem" — no
+# platform suffix. A prebuilt platform gem also matches a bare
+# "-[0-9]*" glob and sorts first (teptris-0.3.39.5-aarch64-linux-gnu
+# before teptris-0.3.39.5), so the pick must anchor on the version.
+srcgem="$(find pkg -maxdepth 1 -name "${GEM}-*.gem" 2>/dev/null \
+  | grep -E "/${GEM}-[0-9][0-9.]*\.gem\$" | head -1 || true)"
 if [ -z "$srcgem" ]; then
   echo "::error::no ruby-platform source gem in pkg/ to verify"
   exit 1
