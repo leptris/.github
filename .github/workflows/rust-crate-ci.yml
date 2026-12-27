@@ -1,0 +1,267 @@
+# rust-crate-ci — the org-owned CI reusable workflow for the leptris
+# rust bindings (leptris-rs, yeptris-rs, teptris-rs).
+#
+# ONE call reads the caller repo's leptris-runtime.toml SSOT and runs:
+#   plan      SSOT read + the vendored-snapshot pin drift assertion +
+#             the patch-only guard (a release PR proposing a non-patch
+#             bump fails CI before merge)
+#   test      the system-engine lane: the engine checked out at the
+#             SSOT engine tag — NEVER at main — built by the repo's
+#             scripts/build_engine.sh, then cargo build/test, cargo fmt
+#             --check and cargo clippy -D warnings (unix runners)
+#   vendored  the vendored-snapshot lane (the engine compiled from
+#             vendor/<engine>/ by cc — the Windows/MSVC surface too)
+#   msrv      the MSRV lane on the SSOT msrv toolchain (vendored, locked)
+#
+# CALLER CONTRACT (docs/runtime-native-release.md):
+#   leptris-runtime.toml   the SSOT ([rust] toolchain, msrv,
+#                          vendored_default, os, lib_path_env)
+#   vendor/<engine>/ENGINE_VERSION or vendor/<engine>/ENGINE_REF
+#                          equal to the SSOT engine pin
+#   scripts/build_engine.sh builds the checked-out engine's shared
+#                          library and prints its path on the LAST stdout
+#                          line; env: ENGINE_SRC (the engine checkout).
+#                          The workflow exports <lib_path_env>=<path>.
+#   Cargo.toml             [package] version == SSOT package_version,
+#                          `vendored` feature compiles the snapshot
+#
+# Permissions: every job declares contents: read — this workflow only
+# checks out and builds. The caller owns the CI concurrency group.
+#
+# TOOLCHAIN: `uses:` cannot take an expression, so the SSOT toolchain is
+# installed through rustup (preinstalled on every hosted runner) instead
+# of a floating toolchain action.
+
+name: rust-crate-ci
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit to test (empty = the calling ref)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package_name: ${{ steps.plan.outputs.package_name }}
+      package_version: ${{ steps.plan.outputs.package_version }}
+      engine_repo: ${{ steps.plan.outputs.engine_repo }}
+      engine_version: ${{ steps.plan.outputs.engine_version }}
+      engine_tag: ${{ steps.plan.outputs.engine_tag }}
+      rust_toolchain: ${{ steps.plan.outputs.rust_toolchain }}
+      rust_msrv: ${{ steps.plan.outputs.rust_msrv }}
+      rust_lib_path_env: ${{ steps.plan.outputs.rust_lib_path_env }}
+      rust_vendored_default: ${{ steps.plan.outputs.rust_vendored_default }}
+      rust_vendor_pin_file: ${{ steps.plan.outputs.rust_vendor_pin_file }}
+      rust_test_matrix: ${{ steps.plan.outputs.rust_test_matrix }}
+      rust_vendored_matrix: ${{ steps.plan.outputs.rust_vendored_matrix }}
+      rust_msrv_matrix: ${{ steps.plan.outputs.rust_msrv_matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Read the SSOT and emit the plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .org-shared/.github/scripts/runtime_plan.py --kind rust \
+            --workflow .org-shared/.github/workflows/rust-crate-ci.yml \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - name: Report the vendored snapshot pin
+        shell: bash
+        env:
+          PIN_FILE: ${{ steps.plan.outputs.rust_vendor_pin_file }}
+          ENGINE_VERSION: ${{ steps.plan.outputs.engine_version }}
+        run: |
+          set -euo pipefail
+          echo "vendored snapshot ${PIN_FILE} == SSOT engine pin v${ENGINE_VERSION} (asserted by plan)"
+
+  # ------------------------------------------------------------------
+  # test: the system-engine lane against the SSOT engine tag. Windows
+  # rides the vendored lane below (the MSVC engine build there is the
+  # cc-compiled snapshot, exactly what a `--features vendored` consumer
+  # gets).
+  # ------------------------------------------------------------------
+  test:
+    name: cargo test (${{ matrix.os }}, engine ${{ needs.plan.outputs.engine_tag }})
+    needs: plan
+    if: always() && !cancelled() && needs.plan.result == 'success'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.rust_test_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      # NEVER at main: the engine the crate is tested against is the
+      # SSOT engine tag (misalignment 13 — yeptris-rs tested main while
+      # its snapshot pinned the tag)
+      - name: Check out the engine at the SSOT tag
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.engine_repo }}
+          ref: ${{ needs.plan.outputs.engine_tag }}
+          path: engine
+          persist-credentials: false
+
+      - name: Install the SSOT Rust toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.rust_toolchain }}
+          COMPONENTS: rustfmt clippy
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          for component in $COMPONENTS; do
+            rustup component add "$component" --toolchain "$TOOLCHAIN"
+          done
+          rustup default "$TOOLCHAIN"
+          rustc --version
+          cargo --version
+
+      - name: Build the engine shared library (SSOT tag)
+        id: engine
+        shell: bash
+        env:
+          ENGINE_SRC: ${{ github.workspace }}/engine
+          LIB_PATH_ENV: ${{ needs.plan.outputs.rust_lib_path_env }}
+        run: |
+          set -euo pipefail
+          [ -f scripts/build_engine.sh ] || {
+            echo "::error::scripts/build_engine.sh is required by the shared rust CI (docs/runtime-native-release.md)"
+            exit 1; }
+          lib="$(bash scripts/build_engine.sh | tail -n 1)"
+          [ -n "$lib" ] || { echo "::error::scripts/build_engine.sh printed no library path"; exit 1; }
+          echo "${LIB_PATH_ENV}=${lib}" >> "$GITHUB_ENV"
+          echo "engine library: $lib"
+
+      - name: cargo build
+        shell: bash
+        run: cargo build --workspace --verbose
+
+      - name: cargo test
+        shell: bash
+        run: cargo test --workspace --verbose
+
+      - name: cargo fmt --check
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo fmt --all --check
+
+      - name: cargo clippy (deny warnings)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # ------------------------------------------------------------------
+  # vendored: the checked-in engine snapshot compiled by cc — no engine
+  # checkout, no lib path: exactly what `cargo add <crate> --features
+  # vendored` gives a consumer. All three OSes from the SSOT.
+  # ------------------------------------------------------------------
+  vendored:
+    name: cargo test --features vendored (${{ matrix.os }})
+    needs: plan
+    if: >-
+      always() && !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.rust_vendored_default == 'true'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.rust_vendored_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install the SSOT Rust toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.rust_toolchain }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+          rustc --version
+
+      - name: cargo build --features vendored
+        shell: bash
+        env:
+          CRATE: ${{ needs.plan.outputs.package_name }}
+        run: cargo build -p "$CRATE" --features vendored --verbose
+
+      - name: cargo test --features vendored
+        shell: bash
+        env:
+          CRATE: ${{ needs.plan.outputs.package_name }}
+        run: cargo test -p "$CRATE" --features vendored --verbose
+
+  # ------------------------------------------------------------------
+  # msrv: the oldest Rust the crate supports downstream, from the SSOT.
+  # ------------------------------------------------------------------
+  msrv:
+    name: cargo test --features vendored (MSRV ${{ needs.plan.outputs.rust_msrv }})
+    needs: plan
+    if: >-
+      always() && !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.rust_msrv != ''
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.rust_msrv_matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install the SSOT MSRV toolchain
+        shell: bash
+        env:
+          TOOLCHAIN: ${{ needs.plan.outputs.rust_msrv }}
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+          rustc --version
+
+      - name: cargo test --features vendored --locked
+        shell: bash
+        env:
+          CRATE: ${{ needs.plan.outputs.package_name }}
+        run: cargo test -p "$CRATE" --features vendored --locked --verbose

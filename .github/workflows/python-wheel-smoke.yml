@@ -1,0 +1,164 @@
+# python-wheel-smoke — the post-publish smoke reusable workflow for the
+# leptris python bindings (leptris-py, yeptris-py, teptris-py).
+#
+# A reusable workflow CANNOT be triggered by workflow_run, so each
+# binding repo carries a thin wheel-smoke.yml caller that owns the
+# trigger:
+#
+#   on:
+#     workflow_run:
+#       workflows: [release]
+#       types: [completed]
+#     workflow_dispatch:
+#       inputs:
+#         version: { type: string, required: false, default: '' }
+#
+#   jobs:
+#     smoke:
+#       if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+#       uses: leptris/.github/.github/workflows/python-wheel-smoke.yml@main
+#       with:
+#         version: ${{ inputs.version || '' }}
+#         ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+#       secrets: inherit
+#
+# (docs/runtime-native-release.md carries the full caller template.)
+#
+# Installs the PUBLISHED wheel from PyPI — never the checkout — on one
+# row per platform family the SSOT declares (glibc linux, musl linux in
+# the pinned alpine container, macOS, Windows) and asserts BOTH halves
+# (leptris-py#442: the 1.10.14.0 upload stopped at the project-size cap
+# after 7 of 24 files):
+#   1. the install succeeded and imports from site-packages, and the
+#      installed __version__ equals the published version;
+#   2. the engine version equals the SSOT engine_version and the repo's
+#      scripts/runtime_smoke.py round-trips a parse.
+
+name: python-wheel-smoke
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Published version to smoke (empty = latest on PyPI)'
+        required: false
+        default: ''
+        type: string
+      ref:
+        description: 'Caller repo commit (leptris-runtime.toml + scripts/runtime_smoke.py); empty = the calling ref'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  # The smoke matrix comes from the same leptris-runtime.toml the release
+  # reads (one row per platform family the SSOT ships), plus the version
+  # resolved from the PyPI JSON API.
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package_name: ${{ steps.plan.outputs.package_name }}
+      package_version: ${{ steps.plan.outputs.package_version }}
+      engine_version: ${{ steps.plan.outputs.engine_version }}
+      python_engine_version_getter: ${{ steps.plan.outputs.python_engine_version_getter }}
+      smoke_matrix: ${{ steps.plan.outputs.python_smoke_matrix }}
+      version: ${{ steps.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Read the SSOT and emit the smoke matrix
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .org-shared/.github/scripts/runtime_plan.py --kind python \
+            --workflow .org-shared/.github/workflows/python-wheel-release.yml \
+            | tee -a "$GITHUB_OUTPUT"
+
+      - name: Resolve the published version to smoke
+        id: resolve
+        shell: bash
+        env:
+          PACKAGE: ${{ steps.plan.outputs.package_name }}
+          WANT: ${{ inputs.version }}
+          SSOT_VERSION: ${{ steps.plan.outputs.package_version }}
+        run: |
+          set -euo pipefail
+          version="${WANT}"
+          if [ -z "${version}" ] || [ "${version}" = "null" ]; then
+            version="$(curl -fsSL "https://pypi.org/pypi/${PACKAGE}/json" \
+              | python3 -c 'import json, sys; print(json.load(sys.stdin)["info"]["version"])')"
+          fi
+          [ -n "${version}" ] || { echo "::error::could not resolve the ${PACKAGE} version to smoke"; exit 1; }
+          if [ "${version}" != "${SSOT_VERSION}" ]; then
+            echo "::warning::smoking ${PACKAGE} ${version} while the SSOT package_version is ${SSOT_VERSION} — the published version lags the repo (leptris-py#442 class)"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "smoking ${PACKAGE} ${version}"
+
+  # One row per platform family: install the published wheel + smoke.
+  smoke:
+    name: smoke (${{ matrix.family }})
+    needs: plan
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.smoke_matrix) }}
+    env:
+      PACKAGE: ${{ needs.plan.outputs.package_name }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      GETTER: ${{ needs.plan.outputs.python_engine_version_getter }}
+      ENGINE_VERSION: ${{ needs.plan.outputs.engine_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      # ---- host rows: the SSOT floor interpreter, install, smoke ----
+      - uses: actions/setup-python@v7
+        if: matrix.kind == 'host'
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install the published wheel and round-trip (host)
+        if: matrix.kind == 'host'
+        shell: bash
+        run: bash .org-shared/.github/scripts/python_registry_smoke.sh
+
+      # ---- musl row: the pinned alpine container (musllinux wheels do
+      # not install on a glibc runner) ----
+      - name: Install the published wheel and round-trip (alpine container)
+        if: matrix.kind == 'alpine'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD:/work" -w /work \
+            -e PACKAGE -e VERSION -e GETTER -e ENGINE_VERSION -e REPO_ROOT=/work \
+            "${{ matrix.image }}" \
+            sh /work/.org-shared/.github/scripts/python_registry_smoke.sh

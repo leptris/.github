@@ -1,0 +1,536 @@
+# python-wheel-release — the org-owned release train for the leptris
+# python bindings (leptris-py, yeptris-py, teptris-py).
+#
+# ONE call reads the caller repo's leptris-runtime.toml (the SSOT:
+# docs/runtime-native-release.md), builds the sdist (+ install-from-
+# tarball self-test) and every wheel cell through pypa/cibuildwheel at
+# ONE pinned version, runs the shared packaging-doctrine +
+# platform-completeness gate, and — when `publish: true` — runs the
+# check-first idempotence guard, creates the v<package_version> tag and
+# GitHub release with the wheel + sdist assets, and uploads to PyPI via
+# Trusted Publishing (OIDC). `publish: false` is the dry run: the whole
+# matrix rehearses with no tag, no release, no upload.
+#
+# CALLER CONTRACT (docs/runtime-native-release.md):
+#   leptris-runtime.toml         the SSOT ([python] floor/abi/minors/
+#                                free_threaded/platforms, engine pin,
+#                                package version)
+#   scripts/make-sdist.sh        builds dist/*.tar.gz (engine source
+#                                vendored; compiles at install)
+#   scripts/cibw_env.sh          optional per-cell CIBW_* hook (emits
+#                                KEY=VALUE lines; reserved keys rejected)
+#   scripts/runtime_smoke.py     import the installed package by name
+#                                and round-trip a parse
+#   <package>.engine_version()   (or the SSOT engine_version_getter)
+#
+# CALLER PERMISSIONS: a publish caller grants contents: write (tag +
+# release) and id-token: write (PyPI Trusted Publishing) and actions:
+# read. A dry-run caller grants read-only — every write job below
+# declares NO permissions of its own and inherits the caller's grant
+# (a called workflow's job permissions are validated statically against
+# the caller's at startup; requesting write here would fail every
+# read-only dry-run caller with startup_failure, the yeptris-ruby#516
+# lesson). The caller owns the workflow-level concurrency group (a
+# reusable workflow cannot declare one):
+#
+#   concurrency:
+#     group: release
+#     cancel-in-progress: false
+#
+# PYPI TRUSTED PUBLISHING: the upload step runs in this called workflow;
+# GitHub mints the caller repo's OIDC identity for a workflow_call, so
+# the binding repo's Trusted Publisher registration (workflow filename =
+# the CALLER's release workflow, environment `pypi`) is the one that
+# matches. The contract doc carries the caller template and notes the
+# PyPI reusable-workflow caveat (warehouse#11096) with the caller-side
+# fallback job (`pypi_upload: false` skips the in-workflow upload; the
+# caller uploads the `python-publish-set` artifact itself).
+
+name: python-wheel-release
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: 'false = dry run: build, verify and gate only (no tag, no release, no PyPI upload)'
+        required: false
+        default: false
+        type: boolean
+      ref:
+        description: 'Commit to build (empty = the calling ref)'
+        required: false
+        default: ''
+        type: string
+      pypi_upload:
+        description: 'false = skip the in-workflow PyPI upload step (caller uploads the publish-set itself)'
+        required: false
+        default: true
+        type: boolean
+    outputs:
+      version:
+        description: 'The package version (SSOT package_version)'
+        value: ${{ jobs.plan.outputs.package_version }}
+      tag:
+        description: 'The release tag (v<package_version>)'
+        value: ${{ jobs.plan.outputs.tag }}
+      publish_needed:
+        description: '"true" when at least one publish-set file is not yet live on PyPI'
+        value: ${{ jobs.publish.outputs.publish_needed }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # The SSOT plan: every matrix and every gate input below comes from
+  # leptris-runtime.toml in the caller repo — no workflow inlines a
+  # floor, a minor, a platform or an image reference. The plan also
+  # drift-asserts pyproject.toml (version, requires-python) and the
+  # workflow's static action pins against the SSOT.
+  # ------------------------------------------------------------------
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package_name: ${{ steps.plan.outputs.package_name }}
+      package_version: ${{ steps.plan.outputs.package_version }}
+      engine_repo: ${{ steps.plan.outputs.engine_repo }}
+      engine_version: ${{ steps.plan.outputs.engine_version }}
+      engine_tag: ${{ steps.plan.outputs.engine_tag }}
+      tag: ${{ steps.plan.outputs.tag }}
+      python_floor: ${{ steps.plan.outputs.python_floor }}
+      python_abi: ${{ steps.plan.outputs.python_abi }}
+      python_free_threaded: ${{ steps.plan.outputs.python_free_threaded }}
+      python_platforms: ${{ steps.plan.outputs.python_platforms }}
+      python_engine_version_getter: ${{ steps.plan.outputs.python_engine_version_getter }}
+      python_required_tokens: ${{ steps.plan.outputs.python_required_tokens }}
+      python_required_free_threaded: ${{ steps.plan.outputs.python_required_free_threaded }}
+      python_required_minors: ${{ steps.plan.outputs.python_required_minors }}
+      python_wheel_matrix: ${{ steps.plan.outputs.python_wheel_matrix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Read the SSOT and emit the plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .org-shared/.github/scripts/runtime_plan.py --kind python \
+            --workflow .org-shared/.github/workflows/python-wheel-release.yml \
+            | tee -a "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # sdist: the source distribution (engine source vendored; compiles at
+  # install) + the install-from-tarball self-test at the SSOT floor —
+  # the 0.2.15 broken-sdist class dies here, not on users.
+  # ------------------------------------------------------------------
+  sdist:
+    name: sdist (+ install self-test)
+    needs: plan
+    if: always() && !cancelled() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      ENGINE_REPO: ${{ needs.plan.outputs.engine_repo }}
+      ENGINE_VERSION: ${{ needs.plan.outputs.engine_version }}
+      ENGINE_TAG: ${{ needs.plan.outputs.engine_tag }}
+      PACKAGE_VERSION: ${{ needs.plan.outputs.package_version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ needs.plan.outputs.python_floor }}
+
+      - name: Build the sdist
+        shell: bash
+        run: bash scripts/make-sdist.sh
+
+      - name: Install from the tarball and round-trip it (SSOT floor)
+        shell: bash
+        env:
+          PACKAGE: ${{ needs.plan.outputs.package_name }}
+          GETTER: ${{ needs.plan.outputs.python_engine_version_getter }}
+          WANT_ENGINE: ${{ needs.plan.outputs.engine_version }}
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          tarballs=(dist/*.tar.gz)
+          [ "${#tarballs[@]}" -eq 1 ] || {
+            echo "::error::scripts/make-sdist.sh must produce exactly one dist/*.tar.gz"; exit 1; }
+          # the sdist compiles the engine at install: a C toolchain + cmake
+          command -v cmake >/dev/null 2>&1 || {
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq cmake ninja-build
+          }
+          venv="$RUNNER_TEMP/sdist-venv"
+          python3 -m venv "$venv"
+          "$venv/bin/python" -m pip install -q --upgrade pip
+          "$venv/bin/python" -m pip install -q "${tarballs[0]}"
+          work="$RUNNER_TEMP/sdist-smoke"
+          rm -rf "$work"; mkdir -p "$work"
+          cp scripts/runtime_smoke.py "$work/"
+          cd "$work"
+          "$venv/bin/python" - "$PACKAGE" "$GETTER" "$WANT_ENGINE" <<'PY'
+          import importlib, pathlib, sys
+          pkg, getter, want = sys.argv[1:4]
+          mod = importlib.import_module(pkg)
+          path = pathlib.Path(getattr(mod, "__file__")).resolve()
+          assert "site-packages" in str(path), f"{pkg} imported from {path} — not the installed distribution"
+          obj = getattr(mod, getter, None)
+          assert obj is not None, f"{pkg} does not expose the engine-version accessor {getter!r}"
+          got = obj() if callable(obj) else obj
+          norm = lambda v: str(v).strip().lstrip("vV")
+          assert norm(got) == norm(want), f"engine version {got!r} != SSOT {want!r}"
+          print(f"sdist self-test: installed {pkg} at {path}; engine {got}")
+          PY
+          "$venv/bin/python" scripts/runtime_smoke.py
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # wheels: one cell per platform from the plan's matrix, cibuildwheel
+  # at ONE pinned version. The plan supplies CIBW_BUILD (derived from
+  # abi/minors/free_threaded), the arch selectors, the container engine
+  # map (podman for the emulated / 32-bit legs) and the dated quay
+  # image pin (never :latest). The repo hook scripts/cibw_env.sh adds
+  # the repo's build recipe (before-all, environment, test command) as
+  # CIBW_* lines; the workflow-reserved keys are rejected.
+  # ------------------------------------------------------------------
+  wheels:
+    name: wheels (${{ matrix.platform }})
+    needs: plan
+    if: always() && !cancelled() && needs.plan.result == 'success'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.python_wheel_matrix) }}
+    env:
+      ENGINE_REPO: ${{ needs.plan.outputs.engine_repo }}
+      ENGINE_VERSION: ${{ needs.plan.outputs.engine_version }}
+      ENGINE_TAG: ${{ needs.plan.outputs.engine_tag }}
+      PACKAGE_VERSION: ${{ needs.plan.outputs.package_version }}
+      CELL_PLATFORM: ${{ matrix.platform }}
+      CELL_ARCH: ${{ matrix.archs_linux != '' && matrix.archs_linux || (matrix.archs_macos != '' && matrix.archs_macos || matrix.archs_windows) }}
+      PLAN_CIBW_ENVIRONMENT: ${{ matrix.plan_cibw_environment }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - name: Register QEMU binfmt handlers for the emulated leg
+        if: matrix.qemu != ''
+        uses: docker/setup-qemu-action@v3
+        with:
+          # pinned binfmt image (never :latest — the unpinned 386 handler
+          # broke the daemon's linux/386 resolution, leptris-py#370)
+          image: tonistiigi/binfmt:qemu-v10.2.3
+          platforms: ${{ matrix.qemu }}
+
+      - name: Install podman (the podman-engine leg)
+        if: matrix.container_engine == 'podman'
+        shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq podman
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the cell's cibuildwheel environment
+        shell: bash
+        env:
+          IMAGE_VAR: ${{ matrix.image_var }}
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          # the plan-derived image pin (dynamic variable name -> GITHUB_ENV)
+          if [ -n "${IMAGE_VAR}" ]; then
+            echo "${IMAGE_VAR}=${IMAGE}" >> "$GITHUB_ENV"
+          fi
+          # the repo hook: emits CIBW_* KEY=VALUE lines for this cell
+          if [ -f scripts/cibw_env.sh ]; then
+            out="$(CELL_OS="${RUNNER_OS}" bash scripts/cibw_env.sh)"
+            while IFS= read -r line; do
+              [ -n "$line" ] || continue
+              key="${line%%=*}"; val="${line#*=}"
+              case "$key" in
+                CIBW_BUILD|CIBW_ARCHS_LINUX|CIBW_ARCHS_MACOS|CIBW_ARCHS_WINDOWS|CIBW_CONTAINER_ENGINE|CIBW_MANYLINUX_*_IMAGE|CIBW_MUSLLINUX_*_IMAGE)
+                  echo "::error::scripts/cibw_env.sh emitted the workflow-reserved key ${key}"
+                  exit 1 ;;
+                CIBW_ENVIRONMENT)
+                  echo "HOOK_CIBW_ENVIRONMENT=${val}" >> "$GITHUB_ENV" ;;
+                CIBW_*)
+                  echo "${line}" >> "$GITHUB_ENV" ;;
+                *)
+                  echo "::error::scripts/cibw_env.sh emitted a non-CIBW_* key ${key}"
+                  exit 1 ;;
+              esac
+            done <<< "$out"
+          fi
+          # defaults when the repo hook did not provide them
+          if ! grep -q '^CIBW_TEST_COMMAND=' "$GITHUB_ENV"; then
+            echo "CIBW_TEST_COMMAND=python scripts/runtime_smoke.py" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build wheels (cibuildwheel)
+        uses: pypa/cibuildwheel@v4.3.5
+        env:
+          CIBW_BUILD: ${{ matrix.cibw_build }}
+          CIBW_ARCHS_LINUX: ${{ matrix.archs_linux }}
+          CIBW_ARCHS_MACOS: ${{ matrix.archs_macos }}
+          CIBW_ARCHS_WINDOWS: ${{ matrix.archs_windows }}
+          CIBW_CONTAINER_ENGINE: ${{ matrix.container_engine || 'docker' }}
+          # the plan fragment first, the repo hook's value last (it wins)
+          CIBW_ENVIRONMENT: "${{ env.PLAN_CIBW_ENVIRONMENT }} ${{ env.HOOK_CIBW_ENVIRONMENT }}"
+        with:
+          output-dir: wheelhouse
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-wheels-${{ matrix.platform }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # verify: the pre-publish gate — packaging doctrine (engine binary +
+  # source in every wheel; sdist carries the source; universal2 macOS
+  # fat Mach-O) AND platform completeness derived from the plan (a
+  # dropped leg fails here, never silently) — then assemble the ONE
+  # publish set (wheels + sdist are one unit, teptris-py#172).
+  # ------------------------------------------------------------------
+  verify:
+    name: verify artifacts
+    needs: [plan, sdist, wheels]
+    if: >-
+      always() && !cancelled() &&
+      needs.plan.result == 'success' &&
+      needs.sdist.result == 'success' &&
+      needs.wheels.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: python-wheels-*
+          path: artifacts
+          merge-multiple: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-sdist
+          path: artifacts
+
+      - name: Packaging doctrine + platform-completeness gate
+        shell: bash
+        env:
+          REQUIRED_TOKENS: ${{ needs.plan.outputs.python_required_tokens }}
+          REQUIRED_FREE_THREADED: ${{ needs.plan.outputs.python_required_free_threaded }}
+          REQUIRED_MINORS: ${{ needs.plan.outputs.python_required_minors }}
+          ABI: ${{ needs.plan.outputs.python_abi }}
+          FREE_THREADED_MINOR: ${{ needs.plan.outputs.python_free_threaded }}
+          UNIVERSAL2: ${{ contains(needs.plan.outputs.python_platforms, 'macosx_universal2') }}
+        run: |
+          set -euo pipefail
+          python3 .org-shared/.github/scripts/python_artifacts_gate.py \
+            --artifacts-dir artifacts \
+            --platforms "$REQUIRED_TOKENS" \
+            --free-threaded "$REQUIRED_FREE_THREADED" \
+            --free-threaded-minor "$FREE_THREADED_MINOR" \
+            --minors "$REQUIRED_MINORS" \
+            --abi "$ABI" \
+            --universal2 "$UNIVERSAL2"
+
+      - name: Assemble the publish set (wheels + sdist are ONE unit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p publish-set
+          find artifacts -maxdepth 1 -type f \( -name '*.whl' -o -name '*.tar.gz' \) \
+            -exec cp {} publish-set/ \;
+          wheels=$(find publish-set -maxdepth 1 -name '*.whl' | wc -l)
+          sdists=$(find publish-set -maxdepth 1 -name '*.tar.gz' | wc -l)
+          echo "publish set: ${wheels} wheels + ${sdists} sdist"
+          [ "${wheels}" -ge 1 ] || { echo "::error::publish set carries no wheels"; exit 1; }
+          [ "${sdists}" -eq 1 ] || { echo "::error::publish set must carry exactly one sdist, got ${sdists}"; exit 1; }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-publish-set
+          path: publish-set/*
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
+  # publish: check-first idempotence guard (the publish-set filenames
+  # vs the PyPI release's live files — a partial upload like #442
+  # resumes with skip-existing), the v<package_version> tag, the GitHub
+  # release with the wheel + sdist assets, and the PyPI Trusted
+  # Publishing upload (OIDC) when `publish: true` and `pypi_upload`.
+  # Permissions are INHERITED from the caller: contents: write (tag +
+  # release) and id-token: write (PyPI OIDC).
+  # ------------------------------------------------------------------
+  publish:
+    name: publish
+    needs: [plan, sdist, wheels, verify]
+    if: >-
+      always() && !cancelled() &&
+      inputs.publish &&
+      needs.plan.result == 'success' &&
+      needs.sdist.result == 'success' &&
+      needs.wheels.result == 'success' &&
+      needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    environment: pypi
+    timeout-minutes: 30
+    outputs:
+      publish_needed: ${{ steps.guard.outputs.publish_needed }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-publish-set
+          path: dist
+
+      - name: Check-first idempotence guard (publish-set vs PyPI JSON API)
+        id: guard
+        shell: bash
+        env:
+          PACKAGE: ${{ needs.plan.outputs.package_name }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: |
+          set -euo pipefail
+          python3 - "$PACKAGE" "$VERSION" "$GITHUB_OUTPUT" dist <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          package, version, output_path, dist_dir = sys.argv[1:5]
+          url = f"https://pypi.org/pypi/{package}/json"
+          try:
+              with urllib.request.urlopen(url, timeout=30) as resp:
+                  data = json.load(resp)
+          except urllib.error.HTTPError as exc:
+              if exc.code != 404:
+                  raise
+              data = {"releases": {}}
+          files = data.get("releases", {}).get(version, [])
+          live = {f["filename"] for f in files if not f.get("yanked")}
+          expected = {
+              name for name in os.listdir(dist_dir)
+              if name.endswith((".whl", ".tar.gz"))
+          }
+          assert expected, f"no artifacts in {dist_dir}"
+          missing = sorted(expected - live)
+          needed = "true" if missing else "false"
+          if missing:
+              print(f"{package} {version}: {len(missing)} of {len(expected)} files not yet live on PyPI — upload runs")
+              for name in missing:
+                  print(f"  missing: {name}")
+          else:
+              print(f"{package} {version}: all {len(expected)} files live on PyPI — idempotent no-op")
+          with open(output_path, "a", encoding="utf-8") as fh:
+              fh.write(f"publish_needed={needed}\n")
+          PY
+
+      - name: Create the release tag (idempotent)
+        if: inputs.publish
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+            echo "::warning::tag ${TAG} already exists — continuing (idempotent)"
+          else
+            git tag "${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Publish to PyPI (Trusted Publishing, check-first idempotent)
+        if: steps.guard.outputs.publish_needed == 'true' && inputs.pypi_upload
+        uses: pypa/gh-action-pypi-publish@v1.14.3
+        with:
+          packages-dir: dist
+          # #442: a resumed upload must add the missing files, not fail
+          # on the ones already there (PyPI keys files by name)
+          skip-existing: true
+
+      - name: GitHub release with the wheel + sdist assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ needs.plan.outputs.package_name }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release ${TAG} exists — attaching any missing assets"
+          else
+            gh release create "$TAG" --title "${PACKAGE} ${VERSION}" --generate-notes
+          fi
+          shopt -s nullglob
+          assets=(dist/*.whl dist/*.tar.gz)
+          for f in "${assets[@]}"; do
+            gh release upload "$TAG" "$f" --clobber || echo "::warning::asset upload skipped for ${f}"
+          done
