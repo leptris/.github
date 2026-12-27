@@ -6,8 +6,12 @@
 #      natives may leak into this gem — the 0.2.40 contamination class)
 #   2. overlay the cell's ext artifact (lib/**)
 #   3. per-minor completeness, from the plan's minors_by_platform: every
-#      minor the SSOT declares for the platform must have its
-#      native_<maj>_<min>.<ext> — a missing minor is a silent FFI
+#      minor the SSOT declares for the platform must have its bundle —
+#      <gem>_native_<maj>_<min>.<ext> (gem-namespaced, the post-#233
+#      spelling: MRI derives the ext's Init symbol from the basename and
+#      dlopens RTLD_GLOBAL, so a bare native_<min> is answerable by a
+#      sibling gem's init on glibc) or the legacy native_<maj>_<min>.<ext>
+#      (gems that have not renamed yet). A missing minor is a silent FFI
 #      degradation on that Ruby, never a ship (ruby#645)
 #   4. pack `rake gem:pack:<platform>` (no compile: the platform task
 #      assembles from the staged natives)
@@ -53,14 +57,17 @@ fi
 missing=""
 for minor in $minors; do
   flat="${minor/./_}"
-  if ! find lib -name "native_${flat}.*" | grep -q .; then
-    missing="${missing} native_${flat}"
+  # accept the gem-namespaced spelling (the post-#233 contract) and the
+  # legacy bare one (a gem that has not renamed yet); the gem's own
+  # loader + smoke gate the exact name it expects
+  if ! find lib \( -name "${GEM}_native_${flat}.*" -o -name "native_${flat}.*" \) | grep -q .; then
+    missing="${missing} ${GEM}_native_${flat}"
   fi
 done
 if [ -n "$missing" ]; then
   echo "::error::${PLATFORM} is missing per-minor bundles:${missing}"
   echo "::error::a missing minor is a silent FFI degradation on that Ruby — blocking publication"
-  find lib -name 'native_*' | sort | sed 's/^/  staged: /'
+  find lib -name '*native_*' | sort | sed 's/^/  staged: /'
   exit 1
 fi
 echo "${PLATFORM}: per-minor set complete [${minors}]"
