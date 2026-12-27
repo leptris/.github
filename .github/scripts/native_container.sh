@@ -44,10 +44,19 @@ else
   apt-get -o Acquire::Check-Valid-Until=false update -qq \
     || apt-get -o Acquire::Check-Valid-Until=false --fix-missing update -qq
   # a leg no official ruby image serves (riscv64 rides debian:trixie)
-  # builds with the DISTRO ruby: install it before the toolchain
+  # builds with the DISTRO ruby: install it before the toolchain.
+  # ruby-full ships no bundler on a plain debian base, and the Gemfile
+  # path below runs `bundle install` — take the distro's own
+  # ruby-bundler package (never a hand-installed Bundler; its version
+  # then flows through the scratch-lock logic below), with a gem
+  # install as the last resort when the package is absent.
   if ! command -v ruby >/dev/null 2>&1; then
-    apt-get install -y -qq --no-install-recommends ruby-full ruby-dev \
+    apt-get install -y -qq --no-install-recommends ruby-full ruby-dev ruby-bundler \
       || apt-get install -y -qq --no-install-recommends --fix-missing ruby-full ruby-dev
+    if ! command -v bundle >/dev/null 2>&1; then
+      apt-get install -y -qq --no-install-recommends ruby-bundler \
+        || gem install bundler --no-document
+    fi
   fi
   apt-get install -y -qq build-essential bash curl ca-certificates git \
     || apt-get install -y -qq --fix-missing build-essential bash curl ca-certificates git
