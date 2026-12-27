@@ -1,0 +1,327 @@
+# npm-wasm-release — the org-owned release train for the leptris
+# TypeScript/WASM bindings (leptris-ts, yeptris-ts, teptris-ts).
+#
+# ONE call reads the caller repo's leptris-runtime.toml SSOT:
+#   plan       the engine pin, the package version, the node matrix,
+#              the emsdk version and the engine-version accessor name —
+#              plus the setup-emsdk pin drift assertion against this
+#              workflow's static `uses:` line.
+#   build-test the full SSOT node x os matrix ([20,22,24] x
+#              [ubuntu,macos,windows]): the engine checked out at the
+#              SSOT engine_version TAG (never a raw SHA, never the
+#              default branch), emsdk from the SSOT, the zero-warning
+#              emcc gate, and the full `npm test`.
+#   publish    (publish: true) rebuilds + retests the TESTED node/OS
+#              cell, runs the check-first idempotence guard (`npm view`),
+#              publishes with npm Trusted Publishing (OIDC —
+#              `npm publish --provenance --access public`), and creates
+#              the v<package_version> tag + GitHub release with the
+#              wasm assets. `publish: false` is the dry run: the matrix
+#              rehearses with no publish, no tag, no release.
+#
+# CALLER CONTRACT (docs/runtime-native-release.md):
+#   leptris-runtime.toml   the SSOT ([ts] node, emsdk, engine_version_fn)
+#   package.json           name + version (version == SSOT)
+#   build.sh               reads ENGINESRC (the engine src dir) and emits
+#                          dist/*.mjs + dist/*.wasm, zero warnings
+#   scripts/runtime_smoke.mjs  imports the package by name and
+#                          round-trips a parse (smoke workflow)
+#   package.json `test`    the FULL suite (npm test)
+#
+# CALLER PERMISSIONS: a publish caller grants contents: write (tag +
+# GitHub release) and id-token: write (npm Trusted Publishing) and
+# actions: read; a dry-run caller grants read-only. Every write job
+# below declares NO permissions of its own and inherits the caller's
+# grant (a called workflow's job permissions are validated statically
+# against the caller's at startup). The caller owns the workflow-level
+# concurrency group:
+#
+#   concurrency:
+#     group: release
+#     cancel-in-progress: false
+#
+# NPM TRUSTED PUBLISHING: npm validates the CALLING workflow's filename
+# (docs.npmjs.com trusted-publishers: "validation checks the calling
+# workflow's name instead of the workflow that actually contains the
+# publish command"), so the npmjs trusted publisher stays registered on
+# the binding repo's caller workflow filename, and id-token: write must
+# be granted on the caller (and inherited here). No registry-url on
+# setup-node: an .npmrc authToken line makes npm ignore the OIDC
+# exchange entirely.
+
+name: npm-wasm-release
+
+on:
+  workflow_call:
+    inputs:
+      publish:
+        description: 'false = dry run: build + test the whole matrix only (no npm publish, no tag, no release)'
+        required: false
+        default: false
+        type: boolean
+      ref:
+        description: 'Commit to build (empty = the calling ref)'
+        required: false
+        default: ''
+        type: string
+    outputs:
+      version:
+        description: 'The package version (SSOT package_version)'
+        value: ${{ jobs.plan.outputs.package_version }}
+      tag:
+        description: 'The release tag (v<package_version>)'
+        value: ${{ jobs.plan.outputs.tag }}
+      published:
+        description: '"true" when the package version is on npm after the run'
+        value: ${{ jobs.publish.outputs.published }}
+
+jobs:
+  # ------------------------------------------------------------------
+  # plan: the SSOT read + the action-pin drift assertion (the
+  # setup-emsdk pin in this workflow must equal [ts].setup_emsdk).
+  # ------------------------------------------------------------------
+  plan:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      package_name: ${{ steps.plan.outputs.package_name }}
+      package_version: ${{ steps.plan.outputs.package_version }}
+      engine_repo: ${{ steps.plan.outputs.engine_repo }}
+      engine_version: ${{ steps.plan.outputs.engine_version }}
+      engine_tag: ${{ steps.plan.outputs.engine_tag }}
+      tag: ${{ steps.plan.outputs.tag }}
+      ts_emsdk: ${{ steps.plan.outputs.ts_emsdk }}
+      ts_engine_version_fn: ${{ steps.plan.outputs.ts_engine_version_fn }}
+      ts_nodes: ${{ steps.plan.outputs.ts_nodes }}
+      ts_os: ${{ steps.plan.outputs.ts_os }}
+      ts_publish_node: ${{ steps.plan.outputs.ts_publish_node }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: Read the SSOT and emit the plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .org-shared/.github/scripts/runtime_plan.py --kind ts \
+            --workflow .org-shared/.github/workflows/npm-wasm-release.yml \
+            | tee -a "$GITHUB_OUTPUT"
+
+  # ------------------------------------------------------------------
+  # build-test: the full SSOT node x OS matrix — engine at the SSOT
+  # tag, emsdk from the SSOT, zero-warning gate, npm test.
+  # ------------------------------------------------------------------
+  build-test:
+    name: build + test (node ${{ matrix.node }}, ${{ matrix.os }})
+    needs: plan
+    if: always() && !cancelled() && needs.plan.result == 'success'
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ${{ fromJSON(needs.plan.outputs.ts_nodes) }}
+        os: ${{ fromJSON(needs.plan.outputs.ts_os) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      # the engine is the SSOT engine_version TAG — no raw SHA, never
+      # the default branch (misalignment 17: yeptris-ts carried two
+      # different SHAs, teptris-ts checked out the default branch)
+      - name: Check out the engine at the SSOT tag
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.engine_repo }}
+          ref: ${{ needs.plan.outputs.engine_tag }}
+          path: engine
+          persist-credentials: false
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ needs.plan.outputs.ts_emsdk }}
+
+      - name: Build the wasm module (zero-warning gate)
+        shell: bash
+        env:
+          ENGINESRC: ${{ github.workspace }}/engine/src
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+          # the wasm32 build is the only lane that compiles the engine with
+          # 32-bit size_t/uintptr_t — warnings there are real portability
+          # bugs (truncated 64-bit constants, UB shifts), not noise
+          ! grep -q "warning:" build.log || {
+            echo "::error::emcc emitted warnings — wasm32 portability class, fix in the engine"
+            exit 1
+          }
+
+      - name: npm test (the full package suite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --no-package-lock
+          npm test
+
+  # ------------------------------------------------------------------
+  # publish: rebuild + retest at the highest SSOT node, check-first
+  # idempotence guard, npm Trusted Publishing (OIDC + provenance), then
+  # the v<package_version> tag + GitHub release with the wasm assets.
+  # Permissions are INHERITED from the caller: contents: write (tag +
+  # release) and id-token: write (npm OIDC).
+  # ------------------------------------------------------------------
+  publish:
+    name: publish (npm trusted publishing)
+    needs: [plan, build-test]
+    if: >-
+      always() && !cancelled() &&
+      inputs.publish &&
+      needs.plan.result == 'success' &&
+      needs.build-test.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      published: ${{ steps.published.outputs.published }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Check out the engine at the SSOT tag
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ needs.plan.outputs.engine_repo }}
+          ref: ${{ needs.plan.outputs.engine_tag }}
+          path: engine
+          persist-credentials: false
+
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          # the SSOT's highest node (npm >= 11.5.1 is required for
+          # Trusted Publishing); NO registry-url: an .npmrc authToken
+          # line makes npm ignore the OIDC exchange entirely
+          node-version: ${{ needs.plan.outputs.ts_publish_node }}
+
+      - uses: mymindstorm/setup-emsdk@v16
+        with:
+          version: ${{ needs.plan.outputs.ts_emsdk }}
+
+      - name: Build the wasm module (zero-warning gate)
+        shell: bash
+        env:
+          ENGINESRC: ${{ github.workspace }}/engine/src
+        run: |
+          set -euo pipefail
+          set -o pipefail
+          bash build.sh 2>&1 | tee build.log
+          ! grep -q "warning:" build.log || {
+            echo "::error::emcc emitted warnings — wasm32 portability class, fix in the engine"
+            exit 1
+          }
+
+      - name: npm test (the full package suite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install --no-audit --no-fund --no-package-lock
+          npm test
+
+      - name: 'Idempotence guard (check-first: skip when live on npm)'
+        id: guard
+        shell: bash
+        env:
+          PACKAGE: ${{ needs.plan.outputs.package_name }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+        run: |
+          set -euo pipefail
+          if npm view "${PACKAGE}@${VERSION}" version >/dev/null 2>&1; then
+            echo "${PACKAGE}@${VERSION} is already on npm — nothing to publish"
+            echo "skip=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: npm publish (Trusted Publishing OIDC, provenance)
+        if: steps.guard.outputs.skip != '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm publish --provenance --access public
+
+      - name: Record the published state
+        id: published
+        shell: bash
+        run: |
+          set -euo pipefail
+          # reaching here means the version is on npm (freshly published
+          # or already live before the run)
+          echo "published=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create the tag + GitHub release with the wasm assets (idempotent)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE: ${{ needs.plan.outputs.package_name }}
+          VERSION: ${{ needs.plan.outputs.package_version }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --tags origin "refs/tags/${TAG}" | grep -q .; then
+            echo "::warning::tag ${TAG} already exists — continuing (idempotent)"
+          else
+            git tag "${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+          shopt -s nullglob
+          assets=(dist/*.mjs dist/*.wasm)
+          [ "${#assets[@]}" -gt 0 ] || {
+            echo "::error::build produced no dist/*.mjs / dist/*.wasm assets"
+            exit 1
+          }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release ${TAG} exists — attaching any missing assets"
+          else
+            gh release create "$TAG" --title "${PACKAGE} ${VERSION}" --generate-notes
+          fi
+          for f in "${assets[@]}"; do
+            gh release upload "$TAG" "$f" --clobber || echo "::warning::asset upload skipped for ${f}"
+          done
