@@ -16,14 +16,23 @@ GEM="${GEM:?GEM is required}"
 SMOKE_SCRIPT="${SMOKE_SCRIPT:-scripts/gem_smoke.rb}"
 
 echo "installing ${gemfile} (ruby ${RUBY_VERSION:-?})"
-if ! gem install --local "$gemfile" --force --no-document; then
-  # --local resolves dependencies from the local cache only. A platform gem
-  # with runtime dependencies (e.g. the eiko* super-model gems) needs
-  # rubygems.org for them, the way a real user installs: retry with remote
-  # dependency resolution (the gem under test is still the local file).
-  echo "local install failed — retrying with remote dependency resolution"
-  gem install "$gemfile" --force --no-document
-fi
+gem install --local "$gemfile" --force --no-document
+
+# --force installs the gem WITHOUT resolving its runtime dependencies.
+# A platform gem with runtime dependencies (the eiko* super-model gems:
+# eikomatrix -> eikomatrix-qr, eikopixel -> eikopixel-png, eikogram-svg ->
+# leptris, ...) needs them present for the smoke to require the gem —
+# install each declared runtime dependency from rubygems.org, the way a
+# real user installs (the gem under test is the local file).
+while IFS=$'\t' read -r dep_name dep_req; do
+  [ -n "$dep_name" ] || continue
+  echo "installing runtime dependency ${dep_name} (${dep_req})"
+  gem install "$dep_name" -v "${dep_req}" --no-document
+done < <(ruby -rrubygems -e '
+  spec = Gem::Specification.find_by_name(ARGV[0])
+  spec.runtime_dependencies.each { |dep| puts "#{dep.name}\t#{dep.requirement}" }
+' "$GEM")
+
 if [ -f scripts/gem_verify.rb ]; then
   ruby scripts/gem_verify.rb
 fi
