@@ -484,9 +484,15 @@ jobs:
         env:
           BUILD_ACTION: ${{ inputs.build_action }}
           BUILD_ACTION_INPUTS: ${{ inputs.build_action_inputs }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          MATRIX_RUBY_VERSIONS: ${{ matrix.ruby_versions }}
         run: |
           set -euo pipefail
           mkdir -p .build-action
+          # The shim is generated per matrix cell with the concrete values
+          # baked in: a nested composite action's `with:` expressions are
+          # evaluated empty by the runner (actions/runner#2800), so no
+          # `${{ }}` forward appears here.
           ruby -ryaml -rjson -e '
             action = ENV.fetch("BUILD_ACTION")
             raw = ENV.fetch("BUILD_ACTION_INPUTS", "").strip
@@ -494,17 +500,13 @@ jobs:
             extra = raw.empty? ? {} : JSON.parse(raw)
             abort "build_action_inputs must be a JSON object" unless extra.is_a?(Hash)
             with_map = {
-              "platform" => "${{ inputs.platform }}",
-              "ruby-versions" => "${{ inputs.ruby-versions }}"
+              "platform" => ENV.fetch("MATRIX_PLATFORM"),
+              "ruby-versions" => ENV.fetch("MATRIX_RUBY_VERSIONS", "")
             }
             extra.each { |k, v| with_map[k.to_s] = v.to_s }
             doc = {
               "name" => "build-action-shim",
               "description" => "generated: forwards to #{action}",
-              "inputs" => {
-                "platform" => { "description" => "gem platform", "required" => true },
-                "ruby-versions" => { "description" => "comma-separated ruby minors", "required" => false, "default" => "" }
-              },
               "runs" => {
                 "using" => "composite",
                 "steps" => [{ "uses" => action, "with" => with_map }]
@@ -516,9 +518,6 @@ jobs:
       - name: Cross-build the platform gem
         id: build
         uses: ./.build-action
-        with:
-          platform: ${{ matrix.platform }}
-          ruby-versions: ${{ matrix.ruby_versions }}
 
       - name: Upload the platform gem
         uses: actions/upload-artifact@v7
