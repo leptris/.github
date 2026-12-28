@@ -5,7 +5,11 @@
 # images come from the resolve-toolchain output (the same images the
 # build cells used).
 #
-# env: GEM, VERSION, MINORS_BY_PLATFORM, TOOLCHAIN, TOOLCHAIN_KEYS
+# env: GEM, VERSION, MINORS_BY_PLATFORM, TOOLCHAIN, TOOLCHAIN_KEYS,
+#      SMOKE_SCRIPT (default scripts/gem_smoke.rb),
+#      SOURCE_VERIFY (default true; false = skip the ruby-platform
+#      source-gem container install — a compile-on-install source gem
+#      that needs a toolchain the verify container lacks, e.g. Rust)
 set -euo pipefail
 
 GEM="${GEM:?GEM is required}"
@@ -13,6 +17,7 @@ VERSION="${VERSION:-}"
 MINORS_BY_PLATFORM="${MINORS_BY_PLATFORM:?MINORS_BY_PLATFORM is required}"
 TOOLCHAIN="${TOOLCHAIN:?TOOLCHAIN (the resolve-toolchain images output) is required}"
 TOOLCHAIN_KEYS="${TOOLCHAIN_KEYS:?TOOLCHAIN_KEYS (the plan output) is required}"
+SOURCE_VERIFY="${SOURCE_VERIFY:-true}"
 
 verify_platform() {
   local plat="$1"
@@ -40,7 +45,7 @@ verify_platform() {
     fi
     echo "::group::verify ${plat} under ruby ${minor} (${image})"
     # alpine images ship no bash: enter through the sh bootstrap
-    docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT \
+    docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT -e SMOKE_SCRIPT \
       "$image" sh /w/.org-shared/.github/scripts/native_sh_bootstrap.sh \
       /w/.org-shared/.github/scripts/native_container_verify.sh "$gemfile"
     echo "::endgroup::"
@@ -54,6 +59,10 @@ verify_platform "x86_64-linux-musl"
 # platform suffix. A prebuilt platform gem also matches a bare
 # "-[0-9]*" glob and sorts first (teptris-0.3.39.5-aarch64-linux-gnu
 # before teptris-0.3.39.5), so the pick must anchor on the version.
+if [ "$SOURCE_VERIFY" != "true" ]; then
+  echo "ruby-platform source gem verify skipped (SOURCE_VERIFY=${SOURCE_VERIFY})"
+  exit 0
+fi
 srcgem="$(find pkg -maxdepth 1 -name "${GEM}-*.gem" 2>/dev/null \
   | grep -E "/${GEM}-[0-9][0-9.]*\.gem\$" | head -1 || true)"
 if [ -z "$srcgem" ]; then
@@ -65,7 +74,7 @@ first_minor="$(printf '%s\n' "$MINORS_BY_PLATFORM" | tr ' ' '\n' | sed -n 's/^x8
 image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$gnu_key" --arg m "$first_minor" '.[$k][$m] // empty')"
 if [ -n "$image" ]; then
   echo "::group::verify source gem under ruby ${first_minor} (${image})"
-  docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT \
+  docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT -e SMOKE_SCRIPT \
     "$image" sh /w/.org-shared/.github/scripts/native_sh_bootstrap.sh \
     /w/.org-shared/.github/scripts/native_container_verify.sh "$srcgem"
   echo "::endgroup::"

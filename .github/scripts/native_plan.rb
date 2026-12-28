@@ -4,13 +4,23 @@
 # native_plan.rb — the shared release-plan reader for
 # leptris/.github's native-gem-release.yml and native-gem-smoke.yml.
 #
-# Reads the gem repository's lib/<gem>/supported.rb — the SINGLE SOURCE
+# Reads the gem repository's supported.rb — the SINGLE SOURCE
 # OF TRUTH for the ruby minor list, the per-platform minor map, the
 # canonical platform list and the glibc floors — validates it against
 # the shared build topology, and emits every downstream job's inputs as
 # GITHUB_OUTPUT key=value lines.
 #
 #   GEM=<gem> ruby -Ilib scripts/native_plan.rb >> "$GITHUB_OUTPUT"
+#
+# The supported.rb location is name-agnostic: lib/<gem>/supported.rb,
+# the nested path of a hyphenated gem (eikomatrix-qr =>
+# lib/eikomatrix/qr/supported.rb), or any lib/**/supported.rb the repo
+# ships. The module is discovered by its contract methods, not by
+# guessing a constant name from the gem name (so hyphenated gem names
+# and nested <Namespace>::<Gem>::Supported modules both work).
+#
+# VERSION_FILE (optional env) names the repo's version file; empty =
+# the conventional locations.
 #
 # Outputs (workflow names):
 #   version             release version read from the checkout
@@ -22,6 +32,7 @@
 #   toolchain_keys      JSON {platform: toolchain key}
 #   native_matrix / musl_matrix / qemu_matrix   JSON matrix includes
 #   assemble_matrix     JSON [{platform: ...}, ...]
+#   build_action_matrix JSON [{platform, ruby_versions, os}, ...] (the build_action lane)
 #   verify_matrix       JSON [{kind, os, platforms, minors}, ...]
 #   smoke_matrix        JSON [{kind, os, platform, minor, toolchain_key, qemu}]
 #   has_native / has_musl / has_qemu             "true" | "false"
@@ -36,28 +47,87 @@ require "json"
 gem_name = ENV.fetch("GEM")
 lib_dir = File.expand_path("lib")
 $LOAD_PATH.unshift(lib_dir) unless $LOAD_PATH.include?(lib_dir)
-require "#{gem_name}/supported"
+
+# ---------------------------------------------------------------------
+# Locate and load supported.rb, name-agnostically. A hyphenated gem's
+# namespace is nested (eikomatrix-qr => lib/eikomatrix/qr/supported.rb);
+# a repo whose layout differs can still put it anywhere under lib/.
+# ---------------------------------------------------------------------
+supported_candidates = [
+  File.join("lib", gem_name, "supported.rb"),
+  File.join("lib", gem_name.tr("-", "/"), "supported.rb")
+]
+supported_file = supported_candidates.find { |path| File.file?(path) } ||
+                 Dir.glob("lib/**/supported.rb").min
+if supported_file.nil?
+  abort "native_plan: no supported.rb (looked in #{supported_candidates.join(', ')} " \
+        "and lib/**/supported.rb — docs/ruby-native-release.md)"
+end
 
 # ---------------------------------------------------------------------
 # The contract surface (docs/ruby-native-release.md): a module that
-# responds to platforms, minors_for(platform), minors_map and
-# glibc_floor_for(platform). <Gem>::Supported is the canonical home;
-# the gem's top-level module is accepted while a repo migrates.
+# responds to platforms, minors_for(platform) and glibc_floor_for(platform)
+# (minors_map is optional — derived from platforms/minors_for when absent).
+# <Gem>::Supported is the canonical home; the gem's top-level module is
+# accepted while a repo migrates. The module is found by walking the
+# constants the file just defined — never by Object.const_get on a name
+# derived from the gem name, which breaks on hyphens (Eikomatrix-qr) and
+# on nested namespaces (Eikomatrix::Qr::Supported).
 # ---------------------------------------------------------------------
-root = Object.const_get(gem_name.capitalize)
-supported =
-  if root.const_defined?(:Supported, false) &&
-     root.const_get(:Supported).respond_to?(:platforms)
-    root.const_get(:Supported)
-  else
-    root
+contract_methods = %i[platforms minors_for glibc_floor_for]
+supported_module = lambda do |mod|
+  return nil unless mod.is_a?(Module)
+  return mod if contract_methods.all? { |name| mod.respond_to?(name) }
+
+  if mod.const_defined?(:Supported, false)
+    inner = mod.const_get(:Supported)
+    return inner if inner.respond_to?(:platforms)
   end
+  nil
+end
 
-%i[platforms minors_for glibc_floor_for].each do |name|
-  next if supported.respond_to?(name)
+before_consts = Object.constants
+load File.expand_path(supported_file)
 
-  abort "native_plan: lib/#{gem_name}/supported.rb does not define " \
-        "#{root}::Supported.#{name} (docs/ruby-native-release.md)"
+find_supported = lambda do |mod, depth|
+  found = supported_module.call(mod)
+  return found if found
+  return nil if depth <= 0
+
+  mod.constants(false).each do |name|
+    begin
+      inner = mod.const_get(name)
+    rescue NameError, LoadError
+      next
+    end
+    next unless inner.is_a?(Module)
+    next if inner.name.to_s.start_with?("Gem::", "Bundler::")
+
+    found = find_supported.call(inner, depth - 1)
+    return found if found
+  end
+  nil
+end
+
+root = nil
+supported = nil
+(Object.constants - before_consts).each do |name|
+  begin
+    mod = Object.const_get(name)
+  rescue NameError, LoadError
+    next
+  end
+  supported = find_supported.call(mod, 3)
+  if supported
+    root = mod
+    break
+  end
+end
+
+unless supported
+  abort "native_plan: #{supported_file} does not define a module " \
+        "responding to #{contract_methods.join('/')} — the gem's " \
+        "<Namespace>::Supported contract (docs/ruby-native-release.md)"
 end
 
 platforms = Array(supported.platforms).map(&:to_s)
@@ -245,6 +315,19 @@ qemu_matrix = rows.select { |row| TOPOLOGY.fetch(row[:cell])[:job] == "build-qem
 
 assemble_matrix = present.keys.map { |name| { platform: name } }
 
+# build_action_matrix: one cell per platform for the generic
+# build_action lane (a gem whose cross-build is a composite action —
+# rb-sys-dock, ... — instead of the C-engine rake-compiler cells).
+# ruby_versions is the comma-separated minor list the action's
+# `ruby-versions` input takes (the rb-sys-dock cross-gem interface).
+build_action_matrix = present.keys.map do |name|
+  {
+    platform: name,
+    ruby_versions: minors_for.call(name).join(","),
+    os: "ubuntu-latest"
+  }
+end
+
 # verify_matrix: the pre-publish install + round-trip cells. Host cells
 # verify the platform gem(s) on the runner itself; linux-all verifies
 # the x86_64 gnu + musl gems and the source gem inside containers.
@@ -297,10 +380,20 @@ smoke_matrix = present.flat_map do |name, cell|
   end
 end
 
-# version: the contract path is lib/<gem>/version.rb; the gem's top-level
-# lib/<gem>.rb is accepted while a repo migrates its VERSION constant.
-version_files = [File.join("lib", gem_name, "version.rb"), File.join("lib", "#{gem_name}.rb")]
-version_file = version_files.find { |path| File.file?(path) }
+# version: VERSION_FILE when the caller pinned it; else the contract
+# path lib/<gem>/version.rb, a hyphenated gem's nested path
+# (eikomatrix-qr => lib/eikomatrix/qr/version.rb), lib/<gem>.rb, or
+# any lib/**/version.rb the repo ships.
+version_files = []
+pinned_version_file = ENV["VERSION_FILE"].to_s
+version_files << pinned_version_file unless pinned_version_file.empty?
+version_files.concat([
+  File.join("lib", gem_name, "version.rb"),
+  File.join("lib", gem_name.tr("-", "/"), "version.rb"),
+  File.join("lib", "#{gem_name}.rb")
+])
+version_file = version_files.find { |path| File.file?(path) } ||
+               Dir.glob("lib/**/version.rb").min
 abort "native_plan: no version file (#{version_files.join(' or ')})" unless version_file
 version = File.read(version_file).match(/VERSION\s*=\s*"([^"]+)"/)&.captures&.first
 abort "native_plan: no VERSION constant in #{version_file}" if version.nil?
@@ -321,6 +414,7 @@ emit "native_matrix", native_matrix
 emit "musl_matrix", musl_matrix
 emit "qemu_matrix", qemu_matrix
 emit "assemble_matrix", assemble_matrix
+emit "build_action_matrix", build_action_matrix
 emit "verify_matrix", verify_cells
 emit "smoke_matrix", smoke_matrix
 emit "has_native", (!native_matrix.empty?).to_s

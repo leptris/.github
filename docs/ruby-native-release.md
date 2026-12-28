@@ -15,6 +15,15 @@ A gem repo's `.github/workflows/release.yml` shrinks to a thin
 `workflow_call` caller (templates below). Everything else the repo must
 implement is the contract in this document.
 
+The same train also serves gems outside the leptris bindings — the
+eiko* Rust/magnus gems, built by a shared rb-sys-dock cross-build
+composite action instead of the C-engine rake-compiler cells — through
+the optional generalized inputs (`build_action`, `build_action_inputs`,
+`source_command`, `version_file`, `bundle_glob`, `smoke_script`,
+`source_verify`; `engine_repo`/`engine_version` are optional). Every
+generalized input defaults to today's C-engine behavior, so existing
+callers are unchanged. See section 6.
+
 ---
 
 ## 1. `lib/<gem>/supported.rb` — the single source of truth
@@ -26,6 +35,14 @@ them** — the plan fails when `supported.rb` names a platform or host
 minor the shared workflow has no cell/step for (the CI drift
 assertion), and the publish completeness gate is derived from the plan
 outputs, never hardcoded.
+
+The file's location is name-agnostic: `lib/<gem>/supported.rb`, the
+nested path of a hyphenated gem (`eikomatrix-qr` →
+`lib/eikomatrix/qr/supported.rb`), or any `lib/**/supported.rb` the
+repo ships. The module is discovered by its contract methods (the
+plan walks the constants the file defines), so a hyphenated gem name or
+a nested namespace (`Eikomatrix::Qr::Supported`) both resolve — the
+plan never derives a constant name from the gem name.
 
 ```ruby
 # frozen_string_literal: true
@@ -361,20 +378,34 @@ jobs:
 
 | input | type | required | meaning |
 |---|---|---|---|
-| `gem` | string | yes | `leptris` \| `yeptris` \| `teptris` |
-| `engine_repo` | string | yes | the C engine repo the binding vendors, `owner/name` |
-| `engine_version` | string | yes | the engine version the build pins (exported as `ENGINE_VERSION`) |
-| `next_version` | string | no | `x.y.z[.w]` or `major/minor/patch`; empty = current `VERSION` (tag + build only) |
+| `gem` | string | yes | `leptris` \| `yeptris` \| `teptris` — or any gem honoring the contract |
+| `engine_repo` | string | no | the C engine repo the binding vendors, `owner/name`; empty = none (a crates.io engine) |
+| `engine_version` | string | no | the engine version the build pins (exported as `ENGINE_VERSION`); empty = none |
+| `next_version` | string | no | `x.y.z[.w]` or `major/minor/patch`; empty = current `VERSION` (tag + build only). A relative bump requires the 4-segment lockstep scheme; a 3-segment gem passes an explicit version |
 | `ref` | string | no | commit to build; empty = the calling ref (publish runs build the default-branch bump) |
 | `publish` | boolean | no (false) | `false` = dry run |
+| `build_action` | string | no (`''`) | composite-action ref (`owner/repo/path@ref` or `./local/path`): the generic cross-build lane — one cell per plan platform calls it with `platform` + `ruby-versions` (the platform's comma-separated minors), expects `pkg/<gem>-*-<platform>.gem`, uploads `pkg-<platform>`; the C-engine build cells and `assemble` skip |
+| `build_action_inputs` | string | no (`''`) | JSON object of extra inputs forwarded to `build_action` |
+| `source_command` | string | no (`bundle exec rake gem:source`) | the command that packs the ruby-platform source gem |
+| `version_file` | string | no (`''`) | VERSION file path; empty = `lib/<gem>/version.rb`, the nested hyphenated path, `lib/<gem>.rb`, or `lib/**/version.rb` |
+| `bundle_glob` | string | no (`''`) | the platform gem's native bundle glob for the completeness gates, with `{minor}`/`{flat}` placeholders (`lib/eikomatrix/qr/{minor}/qr_ruby.so`); no placeholder = one Ruby-independent bundle per platform; empty = the `<gem>_native_<flat>.*` / `native_<flat>.*` naming |
+| `smoke_script` | string | no (`scripts/gem_smoke.rb`) | the gem repo smoke script (run by verify-gems and the smoke workflow) |
+| `source_verify` | boolean | no (true) | `false` = skip the ruby-platform source gem install in verify-gems (a compile-on-install source gem needing a toolchain the verify container lacks, e.g. Rust) |
 
 Secrets: `RELEASE_TOKEN` (optional). Workflow outputs: `version`, `tag`,
 `sha`, `published`.
 
 ### `native-gem-release.yml` jobs
 
-`bump` · `plan` · `resolve-toolchain` · `build-native` · `build-musl` ·
-`build-qemu` · `build-source` · `assemble` · `verify-gems` · `publish`
+`bump` · `plan` · `resolve-toolchain` · `build-action` ·
+`build-native` · `build-musl` · `build-qemu` · `build-source` ·
+`assemble` · `verify-gems` · `gate` · `publish`
+
+`build-action` runs only when `build_action` is set (the C-engine
+cells and `assemble` skip). `gate` runs `native_parity.sh` +
+`native_publish_gate.sh` on EVERY successful build — `publish: false`
+included — so a caller that keeps its own publish job (section 6) still
+gets the plan-derived completeness gate before publishing.
 
 ### `plan` job outputs (the names)
 
@@ -389,6 +420,7 @@ Secrets: `RELEASE_TOKEN` (optional). Workflow outputs: `version`, `tag`,
 | `toolchain_keys` | JSON `{platform: toolchain key}` |
 | `native_matrix` / `musl_matrix` / `qemu_matrix` | JSON matrix includes (`os`, `kind`, `platform`, `minors`, `first_minor`, `qemu`, `toolchain_key` for docker cells) |
 | `assemble_matrix` | JSON `[{platform}]` |
+| `build_action_matrix` | JSON `[{platform, ruby_versions, os}]` (the build_action lane) |
 | `verify_matrix` | JSON `[{kind, os, platforms, minors}]` |
 | `has_native` / `has_musl` / `has_qemu` | `"true"` / `"false"` |
 
@@ -417,17 +449,21 @@ simple `minors` / `family` / `arch` / `image`; outputs `images`,
 ### Artifacts
 
 `ext-<platform>` (the build cell's `lib/`), `pkg-<platform>` (the
-assembled platform gem), `pkg-ruby-platform` (the source gem).
+assembled platform gem), `pkg-ruby-platform` (the source gem). In the
+`build_action` lane the `build-action` cell uploads `pkg-<platform>`
+directly (the action produced the finished platform gem).
 
 ### Gates (all in one place, shared by the three repos)
 
-- **per-minor completeness** — `assemble` (before packing) and
-  `publish` (`native_publish_gate.sh`), from `minors_by_platform`
-- **platform completeness** — `publish`, from `platform_list`
+- **per-minor completeness** — `assemble` (before packing), the `gate`
+  job and `publish` (`native_publish_gate.sh`), from
+  `minors_by_platform` (or `bundle_glob`)
+- **platform completeness** — the `gate` job and `publish`, from
+  `platform_list`
 - **glibc floor** — `assemble`, from `floors` (max `GLIBC_2.X` symbol
   version of the packed gem's `.so` files ≤ `glibc_floor_for`)
-- **Ruby-source parity** — `verify-gems` (linux-all) and `publish`,
-  EOL-normalized md5 across every platform variant
+- **Ruby-source parity** — `verify-gems` (linux-all), the `gate` job and
+  `publish`, EOL-normalized md5 across every platform variant
 - **pre-publish install + round-trip** — `verify-gems` (host cells,
   linux containers, the source gem)
 - **idempotent publish** — `publish` (already-pushed gems are skipped;
@@ -440,7 +476,9 @@ assembled platform gem), `pkg-ruby-platform` (the source gem).
 |---|---|---|---|
 | `gem` | string | yes | gem to smoke |
 | `version` | string | no | published version (empty = latest on rubygems.org) |
-| `ref` | string | no | caller repo commit (for `scripts/gem_smoke.rb`) |
+| `ref` | string | no | caller repo commit (for the smoke script) |
+| `version_file` | string | no | VERSION file path (see `native-gem-release.yml`) |
+| `smoke_script` | string | no (`scripts/gem_smoke.rb`) | the gem repo smoke script |
 
 ---
 
@@ -477,3 +515,146 @@ Repo-specific notes:
   and add `platforms` / `glibc_floor_for`; add `riscv64-linux-gnu`;
   its `release-matrix.yml` and `release-dryrun.yml` reduce to the
   callers above.
+
+---
+
+## 6. The `build_action` lane — other gem families (eiko* Rust/magnus gems)
+
+A gem whose native build is a cross-toolchain composite action instead
+of the C-engine rake-compiler cells uses the same train in **build-only**
+mode: the caller calls the train with `publish: false` and keeps its own
+publish job. RubyGems Trusted Publishing matches the OIDC
+`job_workflow_ref` claim, which for a job defined in a called workflow
+names the CALLED workflow file — so the publish job must stay in the
+caller's own `release.yml` (the same reason the eiko* gems' TP entries
+name their own `release.yml`; eikogram-svg-ruby#212).
+
+### 6.1 The shared eiko* cross-build action
+
+`claricle/.github/.github/actions/rb-sys-cross-gem` is the ONE shared
+copy of the rb-sys-dock cross-build composite action (promoted from
+eikogram-svg-ruby's `cross-gem-1.13`, the copy that carried the
+x64-mingw-ucrt binutils 2.45 toolchain pin; it resolves the
+rake-compiler-dock 1.13-line version at run time from the rubygems.org
+versions API). The train's `build_action` input calls it:
+
+```
+build_action: claricle/.github/.github/actions/rb-sys-cross-gem@<sha>
+```
+
+(`.github/workflows/native-gem-release.yml` cannot put an expression in
+`uses:`, so the `build-action` job generates a tiny composite shim that
+forwards `platform` + `ruby-versions` to the configured ref.)
+
+Inputs the train passes: `platform`, `ruby-versions` (the platform's
+comma-separated minors from `supported.rb`). Extra inputs (e.g.
+`build-command`) go through `build_action_inputs` as a JSON object.
+
+### 6.2 Caller template: build-only + local publish
+
+```yaml
+name: release
+
+on:
+  workflow_dispatch:
+
+# ONE release at a time — duplicate dispatches queue behind an in-flight
+# publish instead of racing it into a half-published gem.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (shared train, publish: false)
+    uses: leptris/.github/.github/workflows/native-gem-release.yml@main
+    with:
+      gem: eikomatrix-qr
+      version_file: lib/eikomatrix/qr/version.rb
+      source_command: bundle exec rake gem:native:any
+      smoke_script: scripts/gem_smoke.rb
+      bundle_glob: 'lib/eikomatrix/qr/{minor}/qr_ruby.so'
+      build_action: claricle/.github/.github/actions/rb-sys-cross-gem@<sha>
+      publish: false
+    secrets: inherit
+    permissions:
+      contents: read
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write     # RubyGems Trusted Publishing (OIDC)
+    steps:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          merge-multiple: true
+          path: pkg/
+      - name: Configure RubyGems credentials (Trusted Publishing / OIDC)
+        uses: rubygems/configure-rubygems-credentials@v2.1.0
+      - name: Push the gems to rubygems.org (idempotent)
+        working-directory: pkg/
+        run: |
+          set -euo pipefail
+          final_rc=0
+          for f in *.gem; do
+            if push_out=$(gem push "$f" 2>&1); then echo "$push_out"; continue; fi
+            echo "$push_out"
+            if printf '%s' "$push_out" | grep -qiE 'already been pushed|Repushing of gem versions is not allowed'; then
+              echo "::notice title=Idempotent publish::$f already on rubygems.org; treating as success."
+              continue
+            fi
+            final_rc=1
+          done
+          exit "$final_rc"
+```
+
+What the train runs for that call:
+
+- `plan` — reads `lib/<gem>/supported.rb` (or the nested hyphenated
+  path), emits `platform_list`, `minors_by_platform`,
+  `build_action_matrix`, `verify_matrix`, ...
+- `build-action` — one cell per platform; the shared action builds
+  `pkg/<gem>-*-<platform>.gem`; uploaded as `pkg-<platform>`.
+- `build-source` — `source_command` packs the ruby-platform source gem
+  (`pkg-ruby-platform`).
+- `verify-gems` — installs + round-trips each platform gem on host
+  runners (darwin/mingw) and in linux containers per minor; runs the
+  Ruby-source parity gate. Set `source_verify: false` when the source gem
+  compiles a toolchain the verify container lacks (e.g. Rust).
+- `gate` — `native_publish_gate.sh` (every platform + its declared
+  minors from `supported.rb`, or the `bundle_glob`) + parity. Runs on
+  `publish: false` too.
+
+`bundle_glob` names the native bundle the completeness gates look for in
+each platform gem:
+
+| layout | `bundle_glob` |
+|---|---|
+| per-minor directory (`lib/eikomatrix/qr/3.2/qr_ruby.so`) | `lib/eikomatrix/qr/{minor}/qr_ruby.so` |
+| one Ruby-independent cdylib (`lib/eikogram/svg/native/libclaricle_ffi.so`) | `lib/eikogram/svg/native/libclaricle_ffi.*` (no placeholder → checked once per platform) |
+
+### 6.3 Per-repo prep (eiko* gems)
+
+1. Add `lib/<gem>/supported.rb` (or the nested path for a hyphenated
+   gem) with `platforms`, `minors_for(platform)`, `minors_map`,
+   `glibc_floor_for(platform)`. The platform set and per-platform minors
+   are the SHIPPED policy (e.g. the mingw ucrt minors; `aarch64-mingw-ucrt`
+   carries only the minors the windows-11-arm runner can verify).
+2. Add `scripts/gem_smoke.rb` (wrap the existing
+   `.github/scripts/test_installed_gem.rb`) and pass `smoke_script`.
+3. Replace the hand-written cross-build matrix in `release.yml` with the
+   6.2 caller (local publish job stays); make the dry-run lane a
+   `publish: false` caller on PRs touching native paths.
+4. Delete the repo's private `.github/actions/cross-gem-*` copy once
+   nothing references it — the shared action is the only copy.
+

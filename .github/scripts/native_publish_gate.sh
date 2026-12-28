@@ -6,13 +6,16 @@
 # the incident guard that failed once in leptris-ruby (#745) and once
 # in yeptris (0.6.117.0) while three divergent copies of it existed.
 #
-# env: GEM, VERSION, PLATFORM_LIST, MINORS_BY_PLATFORM
+# env: GEM, VERSION, PLATFORM_LIST, MINORS_BY_PLATFORM, BUNDLE_GLOB (optional)
 set -euo pipefail
 
 GEM="${GEM:?GEM is required}"
 PLATFORM_LIST="${PLATFORM_LIST:?PLATFORM_LIST (the plan output) is required}"
 MINORS_BY_PLATFORM="${MINORS_BY_PLATFORM:?MINORS_BY_PLATFORM (the plan output) is required}"
 VERSION="${VERSION:-}"
+
+# shellcheck source=/dev/null
+source "$(dirname "$0")/native_bundle_check.sh"
 
 rc=0
 checked=0
@@ -40,18 +43,20 @@ for plat in $PLATFORM_LIST; do
   fi
   tar xzf /tmp/publish-gate/data.tar.gz -C /tmp/publish-gate
   missing=""
-  for minor in $minors; do
-    flat="${minor/./_}"
-    # gem-namespaced (the post-#233 contract: the ext's Init symbol is
-    # derived from the basename, so a bare native_<min> collides with a
-    # sibling gem under RTLD_GLOBAL) or the legacy bare spelling for a
-    # gem that has not renamed yet
-    if ! find /tmp/publish-gate \( -name "${GEM}_native_${flat}.*" -o -name "native_${flat}.*" \) | grep -q .; then
-      missing="${missing} ${GEM}_native_${flat}"
+  if bundle_glob_is_per_minor; then
+    for minor in $minors; do
+      if ! bundle_present /tmp/publish-gate "$GEM" "$minor"; then
+        missing="${missing} $(bundle_name_for "$GEM" "$minor")"
+      fi
+    done
+  else
+    # one Ruby-independent bundle shared by every minor
+    if ! bundle_present /tmp/publish-gate "$GEM" ""; then
+      missing=" $(bundle_name_for "$GEM" "")"
     fi
-  done
+  fi
   if [ -n "$missing" ]; then
-    echo "::error::${gemfile} is missing per-minor bundles:${missing}"
+    echo "::error::${gemfile} is missing its native bundle(s):${missing}"
     rc=1
   else
     echo "${plat}: complete [${minors}]"

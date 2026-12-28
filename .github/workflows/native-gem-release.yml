@@ -16,6 +16,15 @@
 #   rake gem:source          the ruby-platform source gem
 #   scripts/gem_smoke.rb     install + round-trip (optional gem_verify.rb)
 #
+# Generalized lane (every input optional; defaults = the contract above):
+# `build_action` (+ `build_action_inputs`) builds each platform with a
+# composite cross-build action (e.g. rb-sys-dock) instead of the C-engine
+# cells; `source_command`, `version_file`, `bundle_glob`, `smoke_script`
+# and `source_verify` override the contract defaults; `engine_repo` /
+# `engine_version` may be empty. The `gate` job runs the plan-derived
+# completeness gate on every successful build, publish: false included.
+# docs/ruby-native-release.md section 6.
+#
 # CONCURRENCY: a reusable workflow CANNOT declare workflow-level
 # concurrency (the call fails at parse time before any job runs). The
 # global release group lives in each repo's release.yml caller:
@@ -47,16 +56,18 @@ on:
   workflow_call:
     inputs:
       gem:
-        description: 'Gem to release: leptris | yeptris | teptris'
+        description: 'Gem to release: leptris | yeptris | teptris | any gem honoring the contract'
         required: true
         type: string
       engine_repo:
-        description: 'Engine repo the binding vendors, owner/name (e.g. leptris/leptris)'
-        required: true
+        description: 'Engine repo the binding vendors, owner/name (e.g. leptris/leptris). Empty = none (a crates.io engine)'
+        required: false
+        default: ''
         type: string
       engine_version:
-        description: 'Engine version the build pins (the gem repo Rakefile pin stays its default)'
-        required: true
+        description: 'Engine version the build pins (the gem repo Rakefile pin stays its default). Empty = none'
+        required: false
+        default: ''
         type: string
       next_version:
         description: 'Version to release: x.y.z[.w] or major/minor/patch. Empty = current VERSION (tag + build only)'
@@ -72,6 +83,60 @@ on:
         description: 'false = dry run: no bump, no tag, no push, no GitHub release'
         required: false
         default: false
+        type: boolean
+      # ---- the generalized lane (every input optional; empty = today's
+      # C-engine rake-compiler behavior) --------------------------------
+      build_action:
+        description: >-
+          Composite-action ref that cross-builds one platform
+          (`owner/repo/path@ref`, or a `./local/path` in the caller repo).
+          When set, one cell per plan platform calls it with `platform` +
+          `ruby-versions` (the platform's comma-separated minors from the
+          plan), expects pkg/<gem>-*-<platform>.gem and uploads it as
+          pkg-<platform>; the C-engine build cells and assemble skip.
+        required: false
+        default: ''
+        type: string
+      build_action_inputs:
+        description: >-
+          JSON object of extra inputs forwarded to build_action (e.g.
+          {"build-command": "..."}). Ignored when build_action is empty.
+        required: false
+        default: ''
+        type: string
+      source_command:
+        description: 'Command that packs the ruby-platform source gem (default: bundle exec rake gem:source)'
+        required: false
+        default: 'bundle exec rake gem:source'
+        type: string
+      version_file:
+        description: 'VERSION file path (default: lib/<gem>/version.rb, lib/<gem>.rb, or a nested lib/**/version.rb)'
+        required: false
+        default: ''
+        type: string
+      bundle_glob:
+        description: >-
+          Glob pattern of a platform gem's native bundle (BUNDLE_GLOB for the
+          completeness gates), relative to the gem root, with optional
+          {minor}/{flat} placeholders (e.g. lib/eikomatrix/qr/{minor}/qr_ruby.so);
+          no placeholder = one Ruby-independent bundle per platform. Empty =
+          the default <gem>_native_<flat>.* / native_<flat>.* naming.
+        required: false
+        default: ''
+        type: string
+      smoke_script:
+        description: 'The gem repo smoke script (default: scripts/gem_smoke.rb)'
+        required: false
+        default: 'scripts/gem_smoke.rb'
+        type: string
+      source_verify:
+        description: >-
+          true (default) = verify-gems installs + round-trips the
+          ruby-platform source gem in a container. Set false for a source
+          gem whose compile-on-install needs a toolchain the verify
+          container lacks (e.g. Rust).
+        required: false
+        default: true
         type: boolean
     secrets:
       RELEASE_TOKEN:
@@ -136,13 +201,18 @@ jobs:
         shell: bash
         env:
           GEM: ${{ inputs.gem }}
+          VERSION_FILE_INPUT: ${{ inputs.version_file }}
           NEXT_VERSION: ${{ inputs.next_version }}
           PUBLISH: ${{ inputs.publish }}
         run: |
           set -euo pipefail
-          version_file="lib/${GEM}/version.rb"
-          [ -f "$version_file" ] || version_file="lib/${GEM}.rb"
-          [ -f "$version_file" ] || { echo "::error::no version file (lib/${GEM}/version.rb or lib/${GEM}.rb)"; exit 1; }
+          version_file="${VERSION_FILE_INPUT}"
+          if [ -z "$version_file" ] || [ "$version_file" = "null" ]; then
+            version_file="lib/${GEM}/version.rb"
+            [ -f "$version_file" ] || version_file="lib/${GEM//-//}/version.rb"
+            [ -f "$version_file" ] || version_file="lib/${GEM}.rb"
+          fi
+          [ -f "$version_file" ] || { echo "::error::no version file (${version_file}; pass version_file)"; exit 1; }
           current=$(ruby -e 'm = File.read(ARGV[0]).match(/VERSION\s*=\s*"([^"]+)"/); abort "no VERSION constant in #{ARGV[0]}" unless m; print m[1]' "$version_file")
           input="${NEXT_VERSION}"
           if [ -z "$input" ] || [ "$input" = "null" ]; then
@@ -151,9 +221,14 @@ jobs:
             candidate="$input"
           elif [[ "$input" =~ ^(major|minor|patch)$ ]]; then
             # the lockstep scheme {engine-semver}.{binding-patch}: a
-            # relative patch bump moves the BINDING (fourth) segment
+            # relative patch bump moves the BINDING (fourth) segment.
+            # A 3-segment (semver) gem has no binding segment — a
+            # relative bump is rejected, pass an explicit version.
             IFS=. read -r ma mi pa qu <<< "$current"
-            qu="${qu:-0}"
+            if [ -z "$qu" ]; then
+              echo "::error::${current} is a 3-segment version — relative '${input}' bumps need the 4-segment lockstep scheme; pass an explicit x.y.z"
+              exit 1
+            fi
             case "$input" in
               major) ma=$((ma + 1)); mi=0; pa=0; qu=0 ;;
               minor) mi=$((mi + 1)); pa=0; qu=0 ;;
@@ -299,6 +374,7 @@ jobs:
       musl_matrix: ${{ steps.plan.outputs.musl_matrix }}
       qemu_matrix: ${{ steps.plan.outputs.qemu_matrix }}
       assemble_matrix: ${{ steps.plan.outputs.assemble_matrix }}
+      build_action_matrix: ${{ steps.plan.outputs.build_action_matrix }}
       verify_matrix: ${{ steps.plan.outputs.verify_matrix }}
       has_native: ${{ steps.plan.outputs.has_native }}
       has_musl: ${{ steps.plan.outputs.has_musl }}
@@ -325,6 +401,7 @@ jobs:
         shell: bash
         env:
           GEM: ${{ inputs.gem }}
+          VERSION_FILE: ${{ inputs.version_file }}
         run: |
           set -euo pipefail
           ruby .org-shared/.github/scripts/native_plan.rb | tee -a "$GITHUB_OUTPUT"
@@ -360,6 +437,97 @@ jobs:
           spec: ${{ needs.plan.outputs.toolchain_matrix }}
 
   # ------------------------------------------------------------------
+  # build-action: the generic cross-build lane. When the caller sets
+  # `build_action` (a composite action ref: owner/repo/path@ref or a
+  # ./local path in the caller repo — e.g. the eiko* family's shared
+  # claricle/.github/.github/actions/rb-sys-cross-gem), one cell per plan
+  # platform calls it with `platform` and the platform's comma-separated
+  # minors (`ruby-versions` — the rb-sys-dock cross-gem interface),
+  # expects pkg/<gem>-*-<platform>.gem and uploads it as pkg-<platform>.
+  # The C-engine cells (build-native/build-musl/build-qemu) and assemble
+  # skip; verify-gems and the gate consume the pkg-* artifacts directly.
+  #
+  # GitHub Actions cannot put an expression in `uses:`, so the job
+  # generates a tiny composite shim action at run time whose single step
+  # forwards the inputs to the configured ref, and invokes the shim from
+  # a static local path (the dynamic-uses pattern).
+  # ------------------------------------------------------------------
+  build-action:
+    name: build-action (${{ matrix.platform }})
+    needs: [bump, plan]
+    if: >-
+      always() && !cancelled() &&
+      needs.bump.result == 'success' &&
+      needs.plan.result == 'success' &&
+      inputs.build_action != ''
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.build_action_matrix) }}
+    env:
+      GEM: ${{ inputs.gem }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.bump.outputs.sha || inputs.ref || github.sha }}
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.4'
+
+      - name: Generate the build-action shim
+        shell: bash
+        env:
+          BUILD_ACTION: ${{ inputs.build_action }}
+          BUILD_ACTION_INPUTS: ${{ inputs.build_action_inputs }}
+        run: |
+          set -euo pipefail
+          mkdir -p .build-action
+          ruby -ryaml -rjson -e '
+            action = ENV.fetch("BUILD_ACTION")
+            raw = ENV.fetch("BUILD_ACTION_INPUTS", "").strip
+            raw = "" if raw == "null"
+            extra = raw.empty? ? {} : JSON.parse(raw)
+            abort "build_action_inputs must be a JSON object" unless extra.is_a?(Hash)
+            with_map = {
+              "platform" => "${{ inputs.platform }}",
+              "ruby-versions" => "${{ inputs.ruby-versions }}"
+            }
+            extra.each { |k, v| with_map[k.to_s] = v.to_s }
+            doc = {
+              "name" => "build-action-shim",
+              "description" => "generated: forwards to #{action}",
+              "inputs" => {
+                "platform" => { "description" => "gem platform", "required" => true },
+                "ruby-versions" => { "description" => "comma-separated ruby minors", "required" => false, "default" => "" }
+              },
+              "runs" => {
+                "using" => "composite",
+                "steps" => [{ "uses" => action, "with" => with_map }]
+              }
+            }
+            File.write(".build-action/action.yml", YAML.dump(doc))
+          '
+
+      - name: Cross-build the platform gem
+        id: build
+        uses: ./.build-action
+        with:
+          platform: ${{ matrix.platform }}
+          ruby-versions: ${{ matrix.ruby_versions }}
+
+      - name: Upload the platform gem
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-${{ matrix.platform }}
+          path: pkg/${{ inputs.gem }}-*-${{ matrix.platform }}.gem
+          if-no-files-found: error
+
+  # ------------------------------------------------------------------
   # build-native: one cell per OS/platform (plan-generated matrix), the
   # minors looped inside the cell. The engine compiles ONCE (the cell's
   # first minor); each further minor builds only its extension against
@@ -376,6 +544,7 @@ jobs:
       always() && !cancelled() &&
       needs.plan.result == 'success' &&
       needs.resolve-toolchain.result == 'success' &&
+      inputs.build_action == '' &&
       needs.plan.outputs.has_native == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
@@ -544,6 +713,7 @@ jobs:
       always() && !cancelled() &&
       needs.plan.result == 'success' &&
       needs.resolve-toolchain.result == 'success' &&
+      inputs.build_action == '' &&
       needs.plan.outputs.has_musl == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
@@ -599,6 +769,7 @@ jobs:
       always() && !cancelled() &&
       needs.plan.result == 'success' &&
       needs.resolve-toolchain.result == 'success' &&
+      inputs.build_action == '' &&
       needs.plan.outputs.has_qemu == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
@@ -674,7 +845,9 @@ jobs:
 
       - name: Pack the ruby-platform source gem
         shell: bash
-        run: bundle exec rake gem:source
+        env:
+          SOURCE_COMMAND: ${{ inputs.source_command }}
+        run: bash -euo pipefail -c "$SOURCE_COMMAND"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -694,6 +867,7 @@ jobs:
       always() && !cancelled() &&
       needs.bump.result == 'success' &&
       needs.plan.result == 'success' &&
+      inputs.build_action == '' &&
       (needs.plan.outputs.has_native != 'true' || needs.build-native.result == 'success') &&
       (needs.plan.outputs.has_musl != 'true' || needs.build-musl.result == 'success') &&
       (needs.plan.outputs.has_qemu != 'true' || needs.build-qemu.result == 'success')
@@ -735,6 +909,7 @@ jobs:
           PLATFORM: ${{ matrix.platform }}
           MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
           FLOORS: ${{ needs.plan.outputs.floors }}
+          BUNDLE_GLOB: ${{ inputs.bundle_glob }}
           ARTIFACT_DIR: ext-dl/${{ matrix.platform }}
         run: bash .org-shared/.github/scripts/native_assemble.sh
 
@@ -752,14 +927,14 @@ jobs:
   # ------------------------------------------------------------------
   verify-gems:
     name: verify-gems (${{ matrix.kind }})
-    needs: [bump, plan, resolve-toolchain, build-source, assemble]
+    needs: [bump, plan, resolve-toolchain, build-source, build-action, assemble]
     if: >-
       always() && !cancelled() &&
       needs.bump.result == 'success' &&
       needs.plan.result == 'success' &&
       needs.resolve-toolchain.result == 'success' &&
       needs.build-source.result == 'success' &&
-      needs.assemble.result == 'success'
+      (needs.assemble.result == 'success' || needs.build-action.result == 'success')
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -772,6 +947,8 @@ jobs:
       GEM: ${{ inputs.gem }}
       PLATFORMS: ${{ matrix.platforms }}
       MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+      SMOKE_SCRIPT: ${{ inputs.smoke_script }}
+      BUNDLE_GLOB: ${{ inputs.bundle_glob }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -808,6 +985,7 @@ jobs:
           VERSION: ${{ needs.bump.outputs.version }}
           TOOLCHAIN: ${{ needs.resolve-toolchain.outputs.images }}
           TOOLCHAIN_KEYS: ${{ needs.plan.outputs.toolchain_keys }}
+          SOURCE_VERIFY: ${{ inputs.source_verify }}
         run: bash .org-shared/.github/scripts/native_verify_linux.sh
 
       # ---- host cells: install + round-trip per minor ----
@@ -883,6 +1061,60 @@ jobs:
         run: bash .org-shared/.github/scripts/native_verify_host.sh 4.1
 
   # ------------------------------------------------------------------
+  # gate: the plan-derived completeness gate (native_publish_gate.sh)
+  # plus the Ruby-source parity gate, run on EVERY successful build —
+  # publish: false included. A caller that keeps its own publish job
+  # (RubyGems Trusted Publishing matches the caller's release.yml
+  # job_workflow_ref) still gets the gate before it publishes.
+  # ------------------------------------------------------------------
+  gate:
+    name: gate (completeness + parity)
+    needs: [bump, plan, build-source, build-action, assemble, verify-gems]
+    if: >-
+      always() && !cancelled() &&
+      needs.bump.result == 'success' &&
+      needs.plan.result == 'success' &&
+      needs.build-source.result == 'success' &&
+      (needs.assemble.result == 'success' || needs.build-action.result == 'success') &&
+      needs.verify-gems.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - name: Check out the shared org scripts at this workflow's pin
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .org-shared
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: pkg-*
+          path: pkg
+          merge-multiple: true
+
+      - name: List the built gems
+        shell: bash
+        run: ls -la pkg/
+
+      - name: Ruby-source parity across platform variants
+        shell: bash
+        run: bash .org-shared/.github/scripts/native_parity.sh
+
+      - name: Platform + per-minor completeness gate (derived from the plan)
+        shell: bash
+        env:
+          GEM: ${{ inputs.gem }}
+          VERSION: ${{ needs.bump.outputs.version }}
+          PLATFORM_LIST: ${{ needs.plan.outputs.platform_list }}
+          MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+          BUNDLE_GLOB: ${{ inputs.bundle_glob }}
+        run: bash .org-shared/.github/scripts/native_publish_gate.sh
+
+  # ------------------------------------------------------------------
   # publish: RubyGems Trusted Publishing (OIDC) + the GitHub release.
   # Runs only on a real publish (publish: true) after every verify cell
   # passed. Gates: Ruby-source parity, then the completeness gate
@@ -895,15 +1127,15 @@ jobs:
   # ------------------------------------------------------------------
   publish:
     name: publish
-    needs: [bump, plan, build-source, assemble, verify-gems]
+    needs: [bump, plan, build-source, build-action, assemble, verify-gems, gate]
     if: >-
       always() && !cancelled() &&
       inputs.publish &&
       needs.bump.result == 'success' &&
       needs.plan.result == 'success' &&
       needs.build-source.result == 'success' &&
-      needs.assemble.result == 'success' &&
-      needs.verify-gems.result == 'success'
+      needs.verify-gems.result == 'success' &&
+      needs.gate.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -943,6 +1175,7 @@ jobs:
           VERSION: ${{ needs.bump.outputs.version }}
           PLATFORM_LIST: ${{ needs.plan.outputs.platform_list }}
           MINORS_BY_PLATFORM: ${{ needs.plan.outputs.minors_by_platform }}
+          BUNDLE_GLOB: ${{ inputs.bundle_glob }}
         run: bash .org-shared/.github/scripts/native_publish_gate.sh
 
       - name: Configure RubyGems credentials (Trusted Publishing / OIDC)
