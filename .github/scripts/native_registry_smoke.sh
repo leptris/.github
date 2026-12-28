@@ -61,9 +61,22 @@ case "$PLATFORM" in
   *musl)
     # rubygems resolution on musl can fall through to the glibc gem —
     # fetch the musl gem file and install it locally, which bypasses
-    # matching entirely
+    # matching entirely. --force installs the local gem without
+    # resolving its runtime dependencies (--local would fail on them:
+    # a gem with runtime dependencies — teptris -> yeptris — cannot
+    # see them in the local cache), so install each declared runtime
+    # dependency from rubygems.org the way a real user installs (the
+    # gem under test is the local file).
     retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
-    gem install "./${GEM}-${VERSION}-${PLATFORM}.gem" --local --no-document
+    gem install --local "./${GEM}-${VERSION}-${PLATFORM}.gem" --force --no-document
+    while IFS=$'\t' read -r dep_name dep_req; do
+      [ -n "$dep_name" ] || continue
+      echo "installing runtime dependency ${dep_name} (${dep_req})"
+      retry gem install "$dep_name" -v "${dep_req}" --no-document
+    done < <(ruby -rrubygems -e '
+      spec = Gem::Specification.find_by_name(ARGV[0])
+      spec.runtime_dependencies.each { |dep| puts "#{dep.name}\t#{dep.requirement}" }
+    ' "$GEM")
     ;;
   "")
     retry gem install "$GEM" --version "$VERSION" --no-document
