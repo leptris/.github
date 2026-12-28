@@ -321,9 +321,17 @@ present.each do |name, cell|
 end
 
 # the verify-gems containers' own keys (glibc-floor aware, see
-# verify_family): add any not already in the matrix.
+# verify_family): add any not already in the matrix — for the
+# platforms native_verify_linux.sh actually looks up (the linux-all
+# leg container-verifies the x86_64 gnu + musl gems and the source
+# gem). A floor-narrowed key for another platform would make the
+# resolver demand an image that family never served (s390x-linux-gnu
+# floor 41 → trixie, but ruby:3.1-trixie does not exist — the 3.1
+# s390x gem builds on bookworm).
+VERIFY_CONTAINER_PLATFORMS = %w[x86_64-linux-gnu x86_64-linux-musl].freeze
 present.each do |name, cell|
   next unless cell[:kind] == "docker"
+  next unless VERIFY_CONTAINER_PLATFORMS.include?(name)
 
   key = verify_toolchain_key.call(name)
   next if toolchain_entries.key?(key)
