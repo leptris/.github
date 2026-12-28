@@ -370,6 +370,7 @@ jobs:
       floors: ${{ steps.plan.outputs.floors }}
       toolchain_matrix: ${{ steps.plan.outputs.toolchain_matrix }}
       toolchain_keys: ${{ steps.plan.outputs.toolchain_keys }}
+      verify_toolchain_keys: ${{ steps.plan.outputs.verify_toolchain_keys }}
       native_matrix: ${{ steps.plan.outputs.native_matrix }}
       musl_matrix: ${{ steps.plan.outputs.musl_matrix }}
       qemu_matrix: ${{ steps.plan.outputs.qemu_matrix }}
@@ -983,7 +984,7 @@ jobs:
         env:
           VERSION: ${{ needs.bump.outputs.version }}
           TOOLCHAIN: ${{ needs.resolve-toolchain.outputs.images }}
-          TOOLCHAIN_KEYS: ${{ needs.plan.outputs.toolchain_keys }}
+          TOOLCHAIN_KEYS: ${{ needs.plan.outputs.verify_toolchain_keys }}
           SOURCE_VERIFY: ${{ inputs.source_verify }}
         run: bash .org-shared/.github/scripts/native_verify_linux.sh
 

@@ -163,6 +163,8 @@ floors = platforms.filter_map do |platform|
   floor.nil? ? nil : "#{platform}:#{floor}"
 end.join(" ")
 
+glibc_floor = lambda { |platform| supported.glibc_floor_for(platform) }
+
 minors_default = platforms.map { |platform| minors_for.call(platform) }
                           .tally.max_by { |_list, count| count }
                           .then { |list, _count| list }
@@ -275,6 +277,35 @@ toolchain_key = lambda do |name|
   cell[:image] ? "#{cell[:arch]}|image" : "#{cell[:arch]}|#{cell[:family]}"
 end
 
+# The glibc version each Docker ruby family carries. The verify-gems
+# containers are chosen from the gem's declared glibc floor: a gem built
+# on a newer base (e.g. the eiko* gems from the Ubuntu 22.04 rb-sys-dock
+# image, glibc 2.34) cannot load inside a bullseye container (glibc
+# 2.31), so a family whose glibc is below the platform's floor is
+# skipped for the verify image. Leptris-family floors (<= 31) keep
+# bullseye, as before.
+FAMILY_GLIBC = {
+  "bullseye" => 31,
+  "bookworm" => 36,
+  "trixie" => 41
+}.freeze
+
+verify_family = lambda do |name, cell|
+  fams = cell[:family].to_s.split
+  floor = glibc_floor.call(name)
+  return fams if floor.nil? || fams.empty?
+
+  kept = fams.select { |family| FAMILY_GLIBC.fetch(family, 0) >= floor.to_i }
+  kept.empty? ? fams : kept
+end
+
+verify_toolchain_key = lambda do |name|
+  cell = TOPOLOGY.fetch(name)
+  return "" unless cell[:kind] == "docker"
+
+  cell[:image] ? "#{cell[:arch]}|image" : "#{cell[:arch]}|#{verify_family.call(name, cell).join(' ')}"
+end
+
 # toolchain_matrix: distinct (arch, family-preference, minors) specs for
 # the composite action; the action returns {key: {minor: image}}.
 toolchain_entries = {}
@@ -287,6 +318,21 @@ present.each do |name, cell|
     image: cell[:image].to_s, minors: []
   }
   entry[:minors] = (entry[:minors] + minors_for.call(name)).uniq.sort_by { |m| m.split(".").map(&:to_i) }
+end
+
+# the verify-gems containers' own keys (glibc-floor aware, see
+# verify_family): add any not already in the matrix.
+present.each do |name, cell|
+  next unless cell[:kind] == "docker"
+
+  key = verify_toolchain_key.call(name)
+  next if toolchain_entries.key?(key)
+
+  toolchain_entries[key] = {
+    key: key, family: verify_family.call(name, cell).join(" "), arch: cell[:arch].to_s,
+    image: cell[:image].to_s,
+    minors: minors_for.call(name).uniq.sort_by { |m| m.split(".").map(&:to_i) }
+  }
 end
 
 def cell_row(name, cell, minors)
@@ -410,6 +456,7 @@ emit "floors", floors
 emit "minors_default", minors_default.join(" ")
 emit "toolchain_matrix", toolchain_entries.values
 emit "toolchain_keys", present.keys.to_h { |name| [name, toolchain_key.call(name)] }
+emit "verify_toolchain_keys", present.keys.to_h { |name| [name, verify_toolchain_key.call(name)] }
 emit "native_matrix", native_matrix
 emit "musl_matrix", musl_matrix
 emit "qemu_matrix", qemu_matrix
