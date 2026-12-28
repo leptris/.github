@@ -491,8 +491,8 @@ jobs:
           mkdir -p .build-action
           # The shim is generated per matrix cell with the concrete values
           # baked in: a nested composite action's `with:` expressions are
-          # evaluated empty by the runner (actions/runner#2800), so no
-          # `${{ }}` forward appears here.
+          # evaluated empty by the runner (actions/runner#2800), so the
+          # shim carries the literal values and no expression forward.
           ruby -ryaml -rjson -e '
             action = ENV.fetch("BUILD_ACTION")
             raw = ENV.fetch("BUILD_ACTION_INPUTS", "").strip
