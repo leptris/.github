@@ -48,29 +48,37 @@ else
 fi
 cp -R "${SRC}/." lib/
 
-# 3. per-minor completeness from the plan output (never an inline list)
+# 3. per-minor completeness from the plan output (never an inline list).
+# The expected bundle naming is BUNDLE_GLOB when the caller sets one
+# (native_bundle_check.sh — the eiko* per-minor layout, or a single
+# Ruby-independent bundle), else the leptris <gem>_native_<flat>.* /
+# legacy native_<flat>.* naming.
+# shellcheck source=/dev/null
+source "$(dirname "$0")/native_bundle_check.sh"
 minors="$(printf '%s\n' "$MINORS_BY_PLATFORM" | tr ' ' '\n' | sed -n "s/^${PLATFORM}://p" | tr '_' ' ')"
 if [ -z "$minors" ]; then
   echo "::error::${PLATFORM} has no minors in the plan output"
   exit 1
 fi
 missing=""
-for minor in $minors; do
-  flat="${minor/./_}"
-  # accept the gem-namespaced spelling (the post-#233 contract) and the
-  # legacy bare one (a gem that has not renamed yet); the gem's own
-  # loader + smoke gate the exact name it expects
-  if ! find lib \( -name "${GEM}_native_${flat}.*" -o -name "native_${flat}.*" \) | grep -q .; then
-    missing="${missing} ${GEM}_native_${flat}"
+if bundle_glob_is_per_minor; then
+  for minor in $minors; do
+    if ! bundle_present . "$GEM" "$minor"; then
+      missing="${missing} $(bundle_name_for "$GEM" "$minor")"
+    fi
+  done
+else
+  if ! bundle_present . "$GEM" ""; then
+    missing=" $(bundle_name_for "$GEM" "")"
   fi
-done
+fi
 if [ -n "$missing" ]; then
-  echo "::error::${PLATFORM} is missing per-minor bundles:${missing}"
+  echo "::error::${PLATFORM} is missing its native bundle(s):${missing}"
   echo "::error::a missing minor is a silent FFI degradation on that Ruby — blocking publication"
-  find lib -name '*native_*' | sort | sed 's/^/  staged: /'
+  find lib -type f \( -name '*.so' -o -name '*.bundle' -o -name '*.dylib' -o -name '*.dll' \) | sort | sed 's/^/  staged: /'
   exit 1
 fi
-echo "${PLATFORM}: per-minor set complete [${minors}]"
+echo "${PLATFORM}: bundle set complete [${minors}]"
 
 # 4. pack from the staged natives
 rm -rf pkg

@@ -5,13 +5,15 @@
 # calling repo checkout so scripts/gem_smoke.rb is reachable.
 #
 # env: GEM; VERSION (empty = latest), PLATFORM (empty = host default),
-#      IN_CONTAINER (1 inside a container image)
+#      IN_CONTAINER (1 inside a container image); SMOKE_SCRIPT (default
+#      scripts/gem_smoke.rb)
 set -euo pipefail
 
 GEM="${GEM:?GEM is required}"
 VERSION="${VERSION:-}"
 PLATFORM="${PLATFORM:-}"
 IN_CONTAINER="${IN_CONTAINER:-0}"
+SMOKE_SCRIPT="${SMOKE_SCRIPT:-scripts/gem_smoke.rb}"
 
 if [ -z "$VERSION" ]; then
   VERSION="$(curl -fsSL "https://rubygems.org/api/v1/versions/${GEM}/latest.json" \
@@ -81,4 +83,4 @@ case "$PLATFORM" in
     ;;
 esac
 
-ruby scripts/gem_smoke.rb
+ruby "$SMOKE_SCRIPT"

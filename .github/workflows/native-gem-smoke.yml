@@ -47,6 +47,16 @@ on:
         required: false
         default: ''
         type: string
+      version_file:
+        description: 'VERSION file path (default: lib/<gem>/version.rb, lib/<gem>.rb, or a nested lib/**/version.rb)'
+        required: false
+        default: ''
+        type: string
+      smoke_script:
+        description: 'The gem repo smoke script (default: scripts/gem_smoke.rb)'
+        required: false
+        default: 'scripts/gem_smoke.rb'
+        type: string
     secrets:
       RELEASE_TOKEN:
         required: false
@@ -85,6 +95,7 @@ jobs:
         shell: bash
         env:
           GEM: ${{ inputs.gem }}
+          VERSION_FILE: ${{ inputs.version_file }}
         run: |
           set -euo pipefail
           ruby .org-shared/.github/scripts/native_plan.rb | tee -a "$GITHUB_OUTPUT"
@@ -141,6 +152,7 @@ jobs:
       GEM: ${{ inputs.gem }}
       VERSION: ${{ needs.plan.outputs.version }}
       PLATFORM: ${{ matrix.platform }}
+      SMOKE_SCRIPT: ${{ inputs.smoke_script }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -185,7 +197,7 @@ jobs:
           image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$TOOLCHAIN_KEY" --arg m "$MINOR" '.[$k][$m] // empty')"
           [ -n "$image" ] || { echo "::error::no toolchain image for ${PLATFORM} ruby ${MINOR}"; exit 1; }
           run=(docker run --rm -v "$PWD:/work" -w /work
-               -e GEM -e VERSION -e PLATFORM -e IN_CONTAINER=1)
+               -e GEM -e VERSION -e PLATFORM -e IN_CONTAINER=1 -e SMOKE_SCRIPT)
           if [ -n "$QEMU" ]; then
             run+=(--platform "$QEMU")
           fi
@@ -203,6 +215,7 @@ jobs:
     env:
       GEM: ${{ inputs.gem }}
       VERSION: ${{ needs.plan.outputs.version }}
+      SMOKE_SCRIPT: ${{ inputs.smoke_script }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -224,4 +237,4 @@ jobs:
             if [ "$attempt" = "6" ]; then exit 1; fi
             sleep 25
           done
-          ruby scripts/gem_smoke.rb
+          ruby "$SMOKE_SCRIPT"
