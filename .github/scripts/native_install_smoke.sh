@@ -24,10 +24,18 @@ gem install --local "$gemfile" --force --no-document
 # leptris, ...) needs them present for the smoke to require the gem —
 # install each declared runtime dependency from rubygems.org, the way a
 # real user installs (the gem under test is the local file).
+# PLATFORM (optional, the platform under test): ruby 3.0-3.2's RubyGems
+# (3.2-3.4) matches a dependency's musl variant inside a glibc container
+# — both parse as "linux" — so pin the dependency install to the
+# platform under test when the caller knows it.
 while IFS=$'\t' read -r dep_name dep_req; do
   [ -n "$dep_name" ] || continue
   echo "installing runtime dependency ${dep_name} (${dep_req})"
-  gem install "$dep_name" -v "${dep_req}" --no-document
+  if [ -n "${PLATFORM:-}" ]; then
+    gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
+  else
+    gem install "$dep_name" -v "${dep_req}" --no-document
+  fi
 done < <(ruby -rrubygems -e '
   spec = Gem::Specification.find_by_name(ARGV[0])
   spec.runtime_dependencies.each { |dep| puts "#{dep.name}\t#{dep.requirement}" }

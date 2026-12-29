@@ -66,13 +66,15 @@ case "$PLATFORM" in
     # a gem with runtime dependencies — teptris -> yeptris — cannot
     # see them in the local cache), so install each declared runtime
     # dependency from rubygems.org the way a real user installs (the
-    # gem under test is the local file).
+    # gem under test is the local file), pinned to the platform under
+    # test (ruby 3.0-3.2's RubyGems matches a dependency's glibc
+    # variant inside a musl container, both parse as "linux").
     retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
     gem install --local "./${GEM}-${VERSION}-${PLATFORM}.gem" --force --no-document
     while IFS=$'\t' read -r dep_name dep_req; do
       [ -n "$dep_name" ] || continue
       echo "installing runtime dependency ${dep_name} (${dep_req})"
-      retry gem install "$dep_name" -v "${dep_req}" --no-document
+      retry gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
     done < <(ruby -rrubygems -e '
       spec = Gem::Specification.find_by_name(ARGV[0])
       spec.runtime_dependencies.each { |dep| puts "#{dep.name}\t#{dep.requirement}" }
@@ -82,7 +84,21 @@ case "$PLATFORM" in
     retry gem install "$GEM" --version "$VERSION" --no-document
     ;;
   *)
-    retry gem install "$GEM" --version "$VERSION" --platform "$PLATFORM" --no-document
+    # fetch the platform gem file and install it locally with --force
+    # (runtime dependencies installed explicitly below, pinned to
+    # $PLATFORM: on ruby 3.0-3.2's RubyGems an unpinned dependency
+    # install inside a glibc container matches the dependency's musl
+    # variant — both parse as "linux").
+    retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
+    gem install --local "./${GEM}-${VERSION}-${PLATFORM}.gem" --force --no-document
+    while IFS=$'\t' read -r dep_name dep_req; do
+      [ -n "$dep_name" ] || continue
+      echo "installing runtime dependency ${dep_name} (${dep_req})"
+      retry gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
+    done < <(ruby -rrubygems -e '
+      spec = Gem::Specification.find_by_name(ARGV[0])
+      spec.runtime_dependencies.each { |dep| puts "#{dep.name}\t#{dep.requirement}" }
+    ' "$GEM")
     # a platform leg MUST resolve the platform gem: a just-pushed
     # platform file can lag the resolver index (rubygems falls back to
     # the pure gem silently). The check is the filesystem — the unpack
