@@ -44,8 +44,13 @@ verify_platform() {
       exit 1
     fi
     echo "::group::verify ${plat} under ruby ${minor} (${image})"
-    # alpine images ship no bash: enter through the sh bootstrap
+    # alpine images ship no bash: enter through the sh bootstrap.
+    # PLATFORM rides along: on ruby 3.0-3.2 (RubyGems 3.2-3.4) an
+    # unpinned dependency install in a glibc container matches the
+    # dependency's musl variant (both parse as "linux") — the install
+    # script pins runtime dependencies to the platform under test.
     docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT -e SMOKE_SCRIPT \
+      -e PLATFORM="$plat" \
       "$image" sh /w/.org-shared/.github/scripts/native_sh_bootstrap.sh \
       /w/.org-shared/.github/scripts/native_container_verify.sh "$gemfile"
     echo "::endgroup::"
@@ -75,6 +80,7 @@ image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$gnu_key" --arg m "$first_min
 if [ -n "$image" ]; then
   echo "::group::verify source gem under ruby ${first_minor} (${image})"
   docker run --rm -v "$PWD:/w" -w /w -e GEM -e BUNDLE_WITHOUT -e SMOKE_SCRIPT \
+    -e PLATFORM="x86_64-linux-gnu" \
     "$image" sh /w/.org-shared/.github/scripts/native_sh_bootstrap.sh \
     /w/.org-shared/.github/scripts/native_container_verify.sh "$srcgem"
   echo "::endgroup::"
