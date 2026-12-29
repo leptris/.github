@@ -44,8 +44,12 @@ for plat in $PLATFORMS; do
       spec = Gem::Package.new(gemfile).spec
       abort "#{gemfile}: packaged platform #{spec.platform} != #{plat}" unless spec.platform.to_s == plat
       minor_us = minor.tr(".", "_")
-      bundle = spec.files.grep(%r{\Alib/(?:[^/]+/)*native_#{minor_us}\.(?:so|bundle)\z})
-      abort "#{gemfile}: no native_#{minor_us} bundle in the package" if bundle.empty?
+      # The bundle is gem-namespaced since #793 (leptris_native_<minor>;
+      # the shared Init symbol used to collide across tris gems under
+      # RTLD_GLOBAL). Legacy un-namespaced names stay accepted for gems
+      # that have not migrated yet.
+      bundle = spec.files.grep(%r{\Alib/(?:[^/]+/)*(?:#{Regexp.escape(gem_name)}_)?native_#{minor_us}\.(?:so|bundle)\z})
+      abort "#{gemfile}: no #{gem_name}_native_#{minor_us} bundle in the package" if bundle.empty?
       engine = spec.files.grep(%r{\Alib/(?:[^/]+/)*(?:lib)?#{Regexp.escape(gem_name)}\.(?:so|dylib|dll)\z})
       abort "#{gemfile}: no #{gem_name} engine library in the package" if engine.empty?
       puts "#{plat}: payload OK (bundle #{bundle.first}, engine #{engine.first})"
