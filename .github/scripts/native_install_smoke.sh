@@ -15,6 +15,14 @@ gemfile="${1:?usage: native_install_smoke.sh <gem-file>}"
 GEM="${GEM:?GEM is required}"
 SMOKE_SCRIPT="${SMOKE_SCRIPT:-scripts/gem_smoke.rb}"
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# RubyGems 3.2 (Ruby 3.0) drops a linux platform's "gnu" suffix to a nil
+# version, which then matches every linux variant — this prelude restores
+# it so `--platform x86_64-linux-gnu` resolves the gnu gem (2026-12-29:
+# the teptris verify-gems linux-all ruby 3.0 cell installed
+# yeptris-x86_64-linux-musl inside a glibc container).
+GNU_PLATFORM_PRELUDE="${SCRIPT_DIR}/rubygems_linux_gnu_platform.rb"
+
 echo "installing ${gemfile} (ruby ${RUBY_VERSION:-?})"
 gem install --local "$gemfile" --force --no-document
 
@@ -32,7 +40,8 @@ while IFS=$'\t' read -r dep_name dep_req; do
   [ -n "$dep_name" ] || continue
   echo "installing runtime dependency ${dep_name} (${dep_req})"
   if [ -n "${PLATFORM:-}" ]; then
-    gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
+    RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}" \
+      gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
   else
     gem install "$dep_name" -v "${dep_req}" --no-document
   fi
