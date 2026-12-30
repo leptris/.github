@@ -10,7 +10,9 @@
 # natively (normalized_linux_version) — restore the version after the
 # old parser runs, and only there.
 #
-# Loaded via RUBYOPT=-r<this file> on the platform-pinned gem commands.
+# Loaded via RUBYOPT=-r<this file> (exported by native_install_smoke.sh
+# and native_registry_smoke.sh for the whole script — installs, the
+# dependency queries and the smoke — on RubyGems < 3.3).
 begin
   require "rubygems"
 rescue LoadError
@@ -28,4 +30,14 @@ if defined?(Gem::Platform) &&
     end
   end
   Gem::Platform.prepend(RubygemsLinuxGnuPlatform)
+  # RubyGems boots before RUBYOPT -r files run and has already parsed
+  # the gemspec stub lines with the old rule; the StubSpecification
+  # cache then pins full_name to ...-x86_64-linux (version nil) and the
+  # gnu gem directory ...-x86_64-linux-gnu never resolves on require.
+  # Drop the cache so every stub is recomputed through the patched
+  # parser (verified on Ruby 3.0.7 / RubyGems 3.2.33: before reset
+  # Gem::Specification.stubs full_name = yeptris-0.6.121.0-x86_64-linux,
+  # after reset = yeptris-0.6.121.0-x86_64-linux-gnu).
+  Gem::Specification.reset if defined?(Gem::Specification) &&
+                              Gem::Specification.respond_to?(:reset)
 end
