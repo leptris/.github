@@ -21,7 +21,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # it so `--platform x86_64-linux-gnu` resolves the gnu gem (2026-12-29:
 # the teptris verify-gems linux-all ruby 3.0 cell installed
 # yeptris-x86_64-linux-musl inside a glibc container).
+# It must ride the smoke process too: the gnu gem installs under
+# ...-x86_64-linux-gnu, while an unpatched RubyGems 3.2 recomputes that
+# spec's full_name as ...-x86_64-linux (version nil) at activation,
+# misses its gem dir, and the smoke's require LoadError falls back to
+# installing the musl variant (2026-12-30: the same cell aborted in
+# ensure_runtime_deps with libc.musl-x86_64.so.1).
 GNU_PLATFORM_PRELUDE="${SCRIPT_DIR}/rubygems_linux_gnu_platform.rb"
+export RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}"
 
 if [ -z "$VERSION" ]; then
   VERSION="$(curl -fsSL "https://rubygems.org/api/v1/versions/${GEM}/latest.json" \
@@ -77,14 +84,12 @@ case "$PLATFORM" in
     # gem under test is the local file), pinned to the platform under
     # test (ruby 3.0-3.2's RubyGems matches a dependency's glibc
     # variant inside a musl container, both parse as "linux").
-    RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}" \
-      retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
+    retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
     gem install --local "./${GEM}-${VERSION}-${PLATFORM}.gem" --force --no-document
     while IFS=$'\t' read -r dep_name dep_req; do
       [ -n "$dep_name" ] || continue
       echo "installing runtime dependency ${dep_name} (${dep_req})"
-      RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}" \
-        retry gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
+      retry gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
     done < <(ruby -rrubygems -e '
       spec = Gem::Specification.find_by_name(ARGV[0])
       spec.runtime_dependencies.each { |dep| puts "#{dep.name}\t#{dep.requirement}" }
@@ -99,14 +104,12 @@ case "$PLATFORM" in
     # $PLATFORM: on ruby 3.0-3.2's RubyGems an unpinned dependency
     # install inside a glibc container matches the dependency's musl
     # variant — both parse as "linux").
-    RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}" \
-      retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
+    retry gem fetch "$GEM" -v "$VERSION" --platform "$PLATFORM"
     gem install --local "./${GEM}-${VERSION}-${PLATFORM}.gem" --force --no-document
     while IFS=$'\t' read -r dep_name dep_req; do
       [ -n "$dep_name" ] || continue
       echo "installing runtime dependency ${dep_name} (${dep_req})"
-      RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}" \
-        retry gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
+      retry gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
     done < <(ruby -rrubygems -e '
       spec = Gem::Specification.find_by_name(ARGV[0])
       spec.runtime_dependencies.each { |dep| puts "#{dep.name}\t#{dep.requirement}" }

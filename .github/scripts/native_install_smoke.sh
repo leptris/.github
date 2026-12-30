@@ -21,7 +21,14 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # it so `--platform x86_64-linux-gnu` resolves the gnu gem (2026-12-29:
 # the teptris verify-gems linux-all ruby 3.0 cell installed
 # yeptris-x86_64-linux-musl inside a glibc container).
+# It must ride the smoke process too: the gnu gem installs under
+# ...-x86_64-linux-gnu, while an unpatched RubyGems 3.2 recomputes that
+# spec's full_name as ...-x86_64-linux (version nil) at activation,
+# misses its gem dir, and the smoke's require LoadError falls back to
+# installing the musl variant (2026-12-30: the same cell aborted in
+# ensure_runtime_deps with libc.musl-x86_64.so.1).
 GNU_PLATFORM_PRELUDE="${SCRIPT_DIR}/rubygems_linux_gnu_platform.rb"
+export RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}"
 
 echo "installing ${gemfile} (ruby ${RUBY_VERSION:-?})"
 gem install --local "$gemfile" --force --no-document
@@ -40,8 +47,7 @@ while IFS=$'\t' read -r dep_name dep_req; do
   [ -n "$dep_name" ] || continue
   echo "installing runtime dependency ${dep_name} (${dep_req})"
   if [ -n "${PLATFORM:-}" ]; then
-    RUBYOPT="-r${GNU_PLATFORM_PRELUDE}${RUBYOPT:+ ${RUBYOPT}}" \
-      gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
+    gem install "$dep_name" -v "${dep_req}" --platform "${PLATFORM}" --no-document
   else
     gem install "$dep_name" -v "${dep_req}" --no-document
   fi
