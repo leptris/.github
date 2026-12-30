@@ -28,4 +28,15 @@ if defined?(Gem::Platform) &&
     end
   end
   Gem::Platform.prepend(RubygemsLinuxGnuPlatform)
+
+  # RubyGems 3.2 builds its installed-stub index while `require
+  # "rubygems"` runs — before this file can prepend (Gem::Platform
+  # does not exist yet) — so @@stubs holds the nil-version linux
+  # platform. Activation then recomputes full_name as
+  # ...-x86_64-linux, misses the installed ...-x86_64-linux-gnu gem
+  # dir, and `require` raises LoadError (2026-12-30: the teptris
+  # verify-gems ruby 3.0 cell's smoke still failed with the prelude
+  # exported via RUBYOPT, then fell back to installing yeptris-musl).
+  # Rebuild the caches with the patched parser.
+  Gem::Specification.reset
 end
