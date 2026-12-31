@@ -148,7 +148,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.ref || github.sha }}
+          # release-plz release-pr needs a BRANCH to open the PR against:
+          # a bare sha (github.sha on a push) is a detached HEAD and fails
+          # with "release-pr requires a branch" (teptris-rs run 52908646876).
+          ref: ${{ inputs.ref || github.ref }}
           fetch-depth: 0
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
 
