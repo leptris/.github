@@ -601,6 +601,11 @@ jobs:
           persist-credentials: false
 
       # ---- host cells: the engine + ext per minor via setup-ruby ----
+      # The version string is <setup_ruby_prefix><minor>: plain
+      # RubyInstaller (mingw/ucrt) on the default cells, and the MSVC
+      # build on the mswin cells (x64-mswin64 → `mswin-4.1`, the
+      # ruby/actions ruby-4.1.0-x64-mswin64_140 + vcpkg/vcvars MSVC
+      # environment). The prefix comes from the plan (TOPOLOGY).
       - name: Pin the macOS deployment target
         if: runner.os == 'macOS'
         shell: bash
@@ -609,13 +614,25 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker'
         with:
-          ruby-version: ${{ matrix.first_minor }}
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, matrix.first_minor) }}
           bundler-cache: false
 
       - name: Engine + first-minor extension (ruby ${{ matrix.first_minor }})
         if: matrix.kind != 'docker'
         shell: bash
+        env:
+          SETUP_RUBY_PREFIX: ${{ matrix.setup_ruby_prefix }}
         run: |
+          if [ -n "$SETUP_RUBY_PREFIX" ]; then
+            # the MSVC (mswin) cell builds detached: the Gemfile's
+            # source-built runtime dependencies (ffi, yeptris) are not
+            # needed to compile the engine + extension, and building
+            # ffi from source under MSVC inside the build cell is
+            # minutes of noise
+            echo "mswin cell — detached Gemfile build"
+            BUNDLE_GEMFILE=/dev/null rake compile
+            exit 0
+          fi
           if bundle install --jobs 4 --retry 3; then
             bundle exec rake compile
           else
@@ -632,11 +649,13 @@ jobs:
       # a host platform is in the catalogue (drift fails CI there). A
       # Windows setup-ruby re-run can hit an msys EEXIST — degraded
       # loudly, and the assemble completeness gate catches a missing
-      # minor before anything ships.
+      # minor before anything ships. The version carries the same
+      # per-cell prefix as the first-minor step (the static pair cannot
+      # branch on the cell inside a loop).
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker' && contains(matrix.minors, '3.0') && matrix.first_minor != '3.0'
         with:
-          ruby-version: '3.0'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.0') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Extension for ruby 3.0
@@ -646,7 +665,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker' && contains(matrix.minors, '3.1') && matrix.first_minor != '3.1'
         with:
-          ruby-version: '3.1'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.1') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Extension for ruby 3.1
@@ -656,7 +675,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker' && contains(matrix.minors, '3.2') && matrix.first_minor != '3.2'
         with:
-          ruby-version: '3.2'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.2') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Extension for ruby 3.2
@@ -666,7 +685,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker' && contains(matrix.minors, '3.3') && matrix.first_minor != '3.3'
         with:
-          ruby-version: '3.3'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.3') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Extension for ruby 3.3
@@ -676,7 +695,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker' && contains(matrix.minors, '3.4') && matrix.first_minor != '3.4'
         with:
-          ruby-version: '3.4'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.4') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Extension for ruby 3.4
@@ -686,7 +705,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker' && contains(matrix.minors, '4.0') && matrix.first_minor != '4.0'
         with:
-          ruby-version: '4.0'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '4.0') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Extension for ruby 4.0
@@ -696,7 +715,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'docker' && contains(matrix.minors, '4.1') && matrix.first_minor != '4.1'
         with:
-          ruby-version: '4.1'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '4.1') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Extension for ruby 4.1
@@ -950,9 +969,12 @@ jobs:
   # ------------------------------------------------------------------
   # verify-gems: the pre-publish gate. Install every assembled gem and
   # round-trip it under every minor it claims — on darwin-arm,
-  # darwin-x64, windows-x64, windows-arm (host cells) and in linux
-  # containers (x86_64 gnu + musl per minor, plus the source gem), with
-  # the cross-variant Ruby-source parity gate (EOL-normalized).
+  # darwin-x64, windows-x64, windows-arm and windows-mswin-x64 (host
+  # cells) and in linux containers (x86_64 gnu + musl per minor, plus
+  # the source gem), with the cross-variant Ruby-source parity gate
+  # (EOL-normalized). Each host cell sets up ruby as
+  # <setup_ruby_prefix><minor> from the plan: plain RubyInstaller on
+  # the default cells, the MSVC build (`mswin-4.1`) on the mswin cell.
   # ------------------------------------------------------------------
   verify-gems:
     name: verify-gems (${{ matrix.kind }})
@@ -1018,10 +1040,13 @@ jobs:
         run: bash .org-shared/.github/scripts/native_verify_linux.sh
 
       # ---- host cells: install + round-trip per minor ----
+      # The setup-ruby version carries the cell's prefix from the plan
+      # (<setup_ruby_prefix><minor>): empty on the RubyInstaller cells,
+      # `mswin-` on the MSVC cell.
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.0')
         with:
-          ruby-version: '3.0'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.0') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Install + round-trip under ruby 3.0
@@ -1031,7 +1056,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.1')
         with:
-          ruby-version: '3.1'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.1') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Install + round-trip under ruby 3.1
@@ -1041,7 +1066,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.2')
         with:
-          ruby-version: '3.2'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.2') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Install + round-trip under ruby 3.2
@@ -1051,7 +1076,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.3')
         with:
-          ruby-version: '3.3'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.3') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Install + round-trip under ruby 3.3
@@ -1061,7 +1086,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'linux-all' && contains(matrix.minors, '3.4')
         with:
-          ruby-version: '3.4'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '3.4') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Install + round-trip under ruby 3.4
@@ -1071,7 +1096,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'linux-all' && contains(matrix.minors, '4.0')
         with:
-          ruby-version: '4.0'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '4.0') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Install + round-trip under ruby 4.0
@@ -1081,7 +1106,7 @@ jobs:
       - uses: ruby/setup-ruby@v1
         if: matrix.kind != 'linux-all' && contains(matrix.minors, '4.1')
         with:
-          ruby-version: '4.1'
+          ruby-version: ${{ format('{0}{1}', matrix.setup_ruby_prefix, '4.1') }}
           bundler-cache: false
         continue-on-error: ${{ runner.os == 'Windows' }}
       - name: Install + round-trip under ruby 4.1
