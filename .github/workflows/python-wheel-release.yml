@@ -45,6 +45,17 @@
 # PyPI reusable-workflow caveat (warehouse#11096) with the caller-side
 # fallback job (`pypi_upload: false` skips the in-workflow upload; the
 # caller uploads the `python-publish-set` artifact itself).
+#
+# TOKEN IDENTITY: the tag push and the GitHub release use
+# `secrets.RELEASE_TOKEN || github.token`. A GITHUB_TOKEN push is
+# refused ("refusing to allow a GitHub App to create or update workflow
+# ... without `workflows` permission") when the tagged commit's workflow
+# files differ from the default branch head at push time — which happens
+# whenever main moves with a workflow change (a parity baseline, a pin
+# bump) while the release train is still building (teptris-py 0.3.43.0,
+# 2026-12-31: the wave commit df3d5e7 predates #207's parity.yml on
+# main). An optional PAT with the `workflow` scope passes; callers pass
+# it with `secrets: inherit`.
 
 name: python-wheel-release
 
@@ -66,6 +77,13 @@ on:
         required: false
         default: true
         type: boolean
+    secrets:
+      RELEASE_TOKEN:
+        description: >-
+          Optional PAT (contents:write, workflow scope) for the tag push and
+          the GitHub release; GITHUB_TOKEN cannot push a tag whose commit's
+          workflow files differ from the default branch head
+        required: false
     outputs:
       version:
         description: 'The package version (SSOT package_version)'
@@ -442,6 +460,11 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ inputs.ref || github.sha }}
+          # the persisted credential authors the tag push: a PAT with the
+          # workflow scope when the caller provides one (GITHUB_TOKEN is
+          # refused when the tagged commit's workflow files differ from
+          # the default branch head)
+          token: ${{ secrets.RELEASE_TOKEN || github.token }}
 
       - name: Check out the shared org scripts at this workflow's pin
         uses: actions/checkout@v7
@@ -525,7 +548,7 @@ jobs:
       - name: GitHub release with the wheel + sdist assets
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
           PACKAGE: ${{ needs.plan.outputs.package_name }}
           VERSION: ${{ needs.plan.outputs.package_version }}
           TAG: ${{ needs.plan.outputs.tag }}
