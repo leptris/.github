@@ -150,6 +150,7 @@ declares exactly one `runtime`).
 | `musllinux_1_2_aarch64` | `ubuntu-24.04-arm` | `musllinux_aarch64` | docker | — | `quay.io/pypa/musllinux_1_2_aarch64:2026.12.26-1` | `musllinux_1_2_aarch64` |
 | `musllinux_1_2_i686` | `ubuntu-latest` | `musllinux_i686` | podman | — | `quay.io/pypa/musllinux_1_2_i686:2026.12.26-1` | `musllinux_1_2_i686` |
 | `musllinux_1_2_armv7l` | `ubuntu-latest` | `musllinux_armv7l` | podman | `arm` | `quay.io/pypa/musllinux_1_2_armv7l:2026.12.26-1` | `musllinux_1_2_armv7l` |
+| `musllinux_1_2_riscv64` | `ubuntu-latest` | `musllinux_riscv64` | podman | `riscv64` | `quay.io/pypa/musllinux_1_2_riscv64:2026.12.26-1` | `musllinux_1_2_riscv64` |
 | `macosx_universal2` | `macos-latest` | `macosx_universal2` | — | — | — | `universal2` |
 | `win32` | `windows-latest` | `win32` (`CIBW_ARCHS_WINDOWS=x86`) | — | — | — | `win32` |
 | `win_amd64` | `windows-latest` | `win_amd64` | — | — | — | `win_amd64` |
