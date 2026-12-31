@@ -15,6 +15,13 @@ gemfile="${1:?usage: native_install_smoke.sh <gem-file>}"
 GEM="${GEM:?GEM is required}"
 SMOKE_SCRIPT="${SMOKE_SCRIPT:-scripts/gem_smoke.rb}"
 
+# mswin Ruby ships gem.cmd only (no extensionless `gem` binstub for
+# Git Bash): drive RubyGems' own CLI runner through the interpreter
+# there so the same `gem ...` invocations work on every host cell.
+if ! command -v gem >/dev/null 2>&1; then
+  gem() { ruby -rrubygems/gem_runner -e 'Gem::GemRunner.new.run(ARGV)' -- "$@"; }
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # RubyGems 3.2 (Ruby 3.0) drops a linux platform's "gnu" suffix to a nil
 # version, which then matches every linux variant — this prelude restores
