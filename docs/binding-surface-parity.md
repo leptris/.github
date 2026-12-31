@@ -2,8 +2,8 @@
 
 The engine's public headers are the ONE contract. Every function the
 headers mark with the family export macro (`LEPTRIS_API` in
-`leptris/leptris`, `YEPTRIS_API` in `yeptris/yeptris`, `TEPTRIS_API`
-in `teptris/teptris`) is a symbol every binding has to be able to
+`leptris/leptris`, `YEPTRIS_API` in `leptris/yeptris`, `TEPTRIS_API`
+in `leptris/teptris`) is a symbol every binding has to be able to
 reach. Each binding hand-maintains its own low-level declaration of
 that surface, so nothing has ever stopped a new engine function from
 landing with a binding silently missing it (leptris/.github#10).
