@@ -185,7 +185,8 @@ jobs:
           "$venv/bin/python" -m pip install -q "${tarballs[0]}"
           work="$RUNNER_TEMP/sdist-smoke"
           rm -rf "$work"; mkdir -p "$work"
-          cp scripts/runtime_smoke.py "$work/"
+          mkdir -p "$work/scripts"
+          cp scripts/runtime_smoke.py "$work/scripts/"
           cd "$work"
           "$venv/bin/python" - "$PACKAGE" "$GETTER" "$WANT_ENGINE" <<'PY'
           import importlib, pathlib, sys
