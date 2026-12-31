@@ -660,7 +660,12 @@ jobs:
 Outputs: `version`, `tag`, `publish_needed`. Jobs: `plan` · `sdist` ·
 `wheels` · `verify` · `publish`. Artifacts: `python-sdist`,
 `python-wheels-<platform>`, `python-publish-set` (wheels + sdist).
-Secrets: none (OIDC; `RELEASE_TOKEN` is not used here).
+Secrets: `RELEASE_TOKEN` (optional PAT with the `workflow` scope; used
+for the tag push and the GitHub release, falling back to GITHUB_TOKEN).
+GITHUB_TOKEN is refused when the tagged commit's workflow files differ
+from the default branch head at push time — the PAT lets the tag land
+even when main moved with a workflow change while the train was
+building. The PyPI upload itself stays OIDC (no token).
 
 ### `python-wheel-smoke.yml`
 
