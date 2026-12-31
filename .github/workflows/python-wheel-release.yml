@@ -184,8 +184,8 @@ jobs:
           "$venv/bin/python" -m pip install -q --upgrade pip
           "$venv/bin/python" -m pip install -q "${tarballs[0]}"
           work="$RUNNER_TEMP/sdist-smoke"
-          rm -rf "$work"; mkdir -p "$work"
-          cp scripts/runtime_smoke.py "$work/"
+          rm -rf "$work"; mkdir -p "$work/scripts"
+          cp scripts/runtime_smoke.py "$work/scripts/"
           cd "$work"
           "$venv/bin/python" - "$PACKAGE" "$GETTER" "$WANT_ENGINE" <<'PY'
           import importlib, pathlib, sys
@@ -301,9 +301,12 @@ jobs:
               esac
             done <<< "$out"
           fi
-          # defaults when the repo hook did not provide them
+          # defaults when the repo hook did not provide them.
+          # cibuildwheel 4 runs the test command from an isolated temp
+          # dir (not the project root): {project} is the placeholder for
+          # the project root, so the default must go through it.
           if ! grep -q '^CIBW_TEST_COMMAND=' "$GITHUB_ENV"; then
-            echo "CIBW_TEST_COMMAND=python scripts/runtime_smoke.py" >> "$GITHUB_ENV"
+            echo "CIBW_TEST_COMMAND=python {project}/scripts/runtime_smoke.py" >> "$GITHUB_ENV"
           fi
 
       - name: Build wheels (cibuildwheel)

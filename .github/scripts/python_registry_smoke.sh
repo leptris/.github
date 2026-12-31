@@ -52,7 +52,8 @@ while :; do
   sleep 15
 done
 
-cp "$REPO_ROOT/scripts/runtime_smoke.py" "$work/smoke/"
+mkdir -p "$work/smoke/scripts"
+cp "$REPO_ROOT/scripts/runtime_smoke.py" "$work/smoke/scripts/"
 cd "$work/smoke"
 
 "$vp" - "$PACKAGE" "$VERSION" "$GETTER" "$ENGINE_VERSION" <<'PY'

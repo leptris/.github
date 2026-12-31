@@ -134,6 +134,13 @@ PY_TOPOLOGY: dict[str, dict[str, str | bool]] = {
         image_var="CIBW_MUSLLINUX_ARMV7L_IMAGE", match="musllinux_1_2_armv7l",
         env="", host=False,
     ),
+    "musllinux_1_2_riscv64": dict(
+        target="musllinux_riscv64", os="ubuntu-latest", archs_linux="riscv64",
+        engine="podman", qemu="riscv64",
+        image=f"quay.io/pypa/musllinux_1_2_riscv64:{IMAGE_PIN}",
+        image_var="CIBW_MUSLLINUX_RISCV64_IMAGE", match="musllinux_1_2_riscv64",
+        env="", host=False,
+    ),
     "macosx_universal2": dict(
         target="macosx_universal2", os="macos-latest", archs_macos="universal2",
         engine="", qemu="", image="", image_var="", match="universal2",
@@ -359,7 +366,15 @@ def plan_python(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]
         target = spec["target"]
         selectors: list[str] = []
         if abi == "abi3":
-            selectors.append(f"cp{minor_nodot(floor)}-abi3-{target}")
+            # cibuildwheel build identifiers carry NO abi component:
+            # the identifier is cp39-manylinux_x86_64, never
+            # cp39-abi3-manylinux_x86_64 (build-platforms.toml +
+            # selector.py fnmatch). The selector picks the floor
+            # interpreter that builds the wheel; cibuildwheel emits the
+            # cp39-abi3-* FILENAME when the package declares
+            # py_limited_api. A `cp39-abi3-<target>` selector matched
+            # zero identifiers and silently built no wheels at all.
+            selectors.append(f"cp{minor_nodot(floor)}-{target}")
         else:
             selectors.extend(f"cp{minor_nodot(m)}-{target}" for m in minors)
         if ft_minor is not None and pid in ft_platforms:
