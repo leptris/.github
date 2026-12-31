@@ -272,16 +272,33 @@ jobs:
         run: |
           set -euo pipefail
           ruby -e '
-            file, version = ARGV
+            file, version, gem_name = ARGV
             src = File.read(file)
             patched = src.sub(/VERSION\s*=\s*"[^"]+"/, %(VERSION = "#{version}"))
             abort "bump did not take in #{file}" if patched == src
             File.write(file, patched)
-          ' "$VERSION_FILE" "$NEW_VERSION"
+            # Gemfile.lock pins the path-gem version (PATH specs + CHECKSUMS):
+            # CI installs with frozen bundler, so a bump that leaves the lock
+            # stale fails every bundle install ("the gemspecs for path gems
+            # changed"). Keep it in step with the version file.
+            lock_file = "Gemfile.lock"
+            if File.exist?(lock_file)
+              old = src[/VERSION\s*=\s*"([^"]+)"/, 1]
+              lock = File.read(lock_file)
+              updated = lock.gsub(/^(\s*)#{Regexp.escape(gem_name)} \(#{Regexp.escape(old)}\)$/, "\\1#{gem_name} (#{version})")
+              if updated != lock
+                abort "bump did not take in #{lock_file} (#{gem_name} #{old} not found)" unless updated.include?("#{gem_name} (#{version})")
+                File.write(lock_file, updated)
+              end
+            end
+          ' "$VERSION_FILE" "$NEW_VERSION" "$GEM"
           # the platform-native automation identity (github-actions bot)
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add "$VERSION_FILE"
+          if [ -f Gemfile.lock ] && ! git diff --quiet -- Gemfile.lock; then
+            git add Gemfile.lock
+          fi
           git commit -m "Bump ${GEM} to ${NEW_VERSION}"
 
       - name: Land the bump on the default branch + tag
