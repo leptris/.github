@@ -106,7 +106,7 @@ FAMILIES: dict[str, Family] = {
         own_prefix="leptris_wasm_",
     ),
     "yeptris": Family(
-        repo="yeptris/yeptris",
+        repo="leptris/yeptris",
         export_macro="YEPTRIS_API",
         prefix="yeptris_",
         header_globs=("src/include/yeptris.h", "src/include/yeptris/**/*.h",
@@ -114,7 +114,7 @@ FAMILIES: dict[str, Family] = {
         own_prefix="yeptris_wasm_",
     ),
     "teptris": Family(
-        repo="teptris/teptris",
+        repo="leptris/teptris",
         export_macro="TEPTRIS_API",
         prefix="teptris_",
         header_globs=("src/include/teptris/teptris.h", "src/include/teptris/**/*.h"),
