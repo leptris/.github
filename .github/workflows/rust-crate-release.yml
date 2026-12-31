@@ -172,6 +172,40 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
 
+      - name: Sync the runtime SSOT package_version to the release PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          # release-plz bumps Cargo.toml/Cargo.lock/CHANGELOG only; the plan
+          # job requires leptris-runtime.toml package_version == Cargo.toml
+          # [package].version, so the release PR carries the SSOT bump too —
+          # otherwise the post-merge release run fails on drift
+          # (teptris-rs release-plz PR #120, 0.4.10).
+          branch="$(gh pr list --state open --json headRefName --jq '.[].headRefName' | grep -E '^release-plz-' | head -1 || true)"
+          if [ -z "$branch" ]; then
+            echo "no open release-plz PR - nothing to sync"
+            exit 0
+          fi
+          git fetch origin "$branch"
+          git checkout -B "$branch" "origin/$branch"
+          cargo_ver="$(awk -F'"' '/^\[package\]/{p=1;next} /^\[/{p=0} p && /^version[[:space:]]*=/{print $2; exit}' Cargo.toml)"
+          ssot_ver="$(awk -F'"' '/^package_version[[:space:]]*=/{print $2; exit}' leptris-runtime.toml)"
+          [ -n "$cargo_ver" ] || { echo "::error::no [package].version in Cargo.toml"; exit 1; }
+          if [ "$cargo_ver" = "$ssot_ver" ]; then
+            echo "SSOT package_version already ${cargo_ver}"
+            exit 0
+          fi
+          awk -v ver="$cargo_ver" 'BEGIN{done=0} /^package_version[[:space:]]*=/ && !done {print "package_version = \"" ver "\""; done=1; next} {print}' leptris-runtime.toml > leptris-runtime.toml.new
+          mv leptris-runtime.toml.new leptris-runtime.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add leptris-runtime.toml
+          git commit -m "chore(runtime): package_version ${cargo_ver} in the runtime SSOT (release PR sync)"
+          git push origin "HEAD:refs/heads/${branch}"
+          echo "synced leptris-runtime.toml package_version -> ${cargo_ver} on ${branch}"
+
   # ------------------------------------------------------------------
   # release: release-plz phase 2 — OIDC auth, sparse-index existence
   # check, explicit guarded `cargo publish --no-verify`, then
