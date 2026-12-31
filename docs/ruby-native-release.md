@@ -146,6 +146,7 @@ powerpc64le host never selects such a gem). The union shipped today:
 | `x64-mingw32` | build-native · `windows-latest` | host | — |
 | `x64-mingw-ucrt` | build-native · `windows-latest` | host | — |
 | `aarch64-mingw-ucrt` | build-native · `windows-11-arm` | host | — |
+| `x64-mswin64` | build-native · `windows-latest` | host (`mswin-<minor>`, MSVC) | — |
 
 A gem may ship a subset of the list while it migrates; the plan only
 builds/verifies the platforms `supported.rb` names, and fails on a
@@ -166,6 +167,23 @@ loop): the catalogue is `3.0 3.1 3.2 3.3 3.4 4.0 4.1` in
 `scripts/native_plan.rb` (`HOST_STEP_CATALOGUE`) and the workflow
 steps; `plan` FAILS when `supported.rb` gives a host platform a minor
 outside it.
+
+`x64-mswin64` is the MSVC build of Ruby, a different ABI from the
+RubyInstaller mingw/ucrt gems: no ucrt/mingw platform gem matches it.
+The host cell carries `setup_ruby_prefix: "mswin-"` in `TOPOLOGY`, and
+every setup-ruby step on a host cell builds its version as
+`<setup_ruby_prefix><minor>` — `mswin-4.1` resolves through
+`ruby/setup-ruby` to ruby/actions' `ruby-4.1.0-x64-mswin64_140.zip`
+from cache.ruby-lang.org plus the vcpkg/vcvars MSVC environment
+(`windows-mswin-versions.json` / `windows-mswin-toolchain-versions.json`
+in ruby/setup-ruby). `verify_matrix` carries a separate
+`windows-mswin-x64` cell (its own setup-ruby, so the `x64-mswin64` gem
+is installable on the runner), and `smoke_matrix` rows carry the
+resolved `ruby_version` per row. The plan asserts a verify cell's
+prefix agrees with `TOPOLOGY`. The mswin cell's build-native step runs
+detached (`BUNDLE_GEMFILE=/dev/null rake compile`): the Gemfile's
+source-built runtime dependencies (ffi, yeptris) are not needed to
+compile the engine + extension.
 
 ---
 
@@ -418,10 +436,11 @@ gets the plan-derived completeness gate before publishing.
 | `minors_default` | the modal minor set `"3.3 3.4 4.0"` |
 | `toolchain_matrix` | JSON spec for `native-toolchain` |
 | `toolchain_keys` | JSON `{platform: toolchain key}` |
-| `native_matrix` / `musl_matrix` / `qemu_matrix` | JSON matrix includes (`os`, `kind`, `platform`, `minors`, `first_minor`, `qemu`, `toolchain_key` for docker cells) |
+| `native_matrix` / `musl_matrix` / `qemu_matrix` | JSON matrix includes (`os`, `kind`, `platform`, `minors`, `first_minor`, `qemu`, `setup_ruby_prefix`, `toolchain_key` for docker cells) |
 | `assemble_matrix` | JSON `[{platform}]` |
 | `build_action_matrix` | JSON `[{platform, ruby_versions, os}]` (the build_action lane) |
-| `verify_matrix` | JSON `[{kind, os, platforms, minors}]` |
+| `verify_matrix` | JSON `[{kind, os, platforms, minors, setup_ruby_prefix}]` |
+| `smoke_matrix` | JSON `[{kind, os, platform, minor, ruby_version, toolchain_key, qemu}]` (`ruby_version` = the row's setup-ruby value: `<minor>` or `mswin-<minor>`) |
 | `has_native` / `has_musl` / `has_qemu` | `"true"` / `"false"` |
 
 ### `resolve-toolchain` job outputs
@@ -628,7 +647,7 @@ What the train runs for that call:
 - `build-source` — `source_command` packs the ruby-platform source gem
   (`pkg-ruby-platform`).
 - `verify-gems` — installs + round-trips each platform gem on host
-  runners (darwin/mingw) and in linux containers per minor; runs the
+  runners (darwin/mingw/mswin) and in linux containers per minor; runs the
   Ruby-source parity gate. Set `source_verify: false` when the source gem
   compiles a toolchain the verify container lacks (e.g. Rust).
 - `gate` — `native_publish_gate.sh` (every platform + its declared

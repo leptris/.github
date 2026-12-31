@@ -64,7 +64,7 @@ on:
 jobs:
   # The smoke matrix comes from the gem repo's lib/<gem>/supported.rb —
   # the same plan reader the release uses (one row per platform x
-  # minor: host runners for darwin/mingw, containers for linux).
+  # minor: host runners for darwin/mingw/mswin, containers for linux).
   plan:
     runs-on: ubuntu-latest
     outputs:
@@ -166,11 +166,14 @@ jobs:
           path: .org-shared
           persist-credentials: false
 
-      # ---- host rows: setup-ruby the matrix minor, install, smoke ----
+      # ---- host rows: setup-ruby the matrix ruby_version, install,
+      # smoke. ruby_version is the plan's per-row setup-ruby value:
+      # `<minor>` on the RubyInstaller (darwin/mingw/ucrt) rows,
+      # `mswin-<minor>` on the MSVC (x64-mswin64) rows ----
       - uses: ruby/setup-ruby@v1
         if: matrix.kind == 'host'
         with:
-          ruby-version: ${{ matrix.minor }}
+          ruby-version: ${{ matrix.ruby_version }}
           bundler-cache: false
 
       - name: Install the published gem and round-trip (host)

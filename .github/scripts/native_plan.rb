@@ -33,8 +33,8 @@
 #   native_matrix / musl_matrix / qemu_matrix   JSON matrix includes
 #   assemble_matrix     JSON [{platform: ...}, ...]
 #   build_action_matrix JSON [{platform, ruby_versions, os}, ...] (the build_action lane)
-#   verify_matrix       JSON [{kind, os, platforms, minors}, ...]
-#   smoke_matrix        JSON [{kind, os, platform, minor, toolchain_key, qemu}]
+#   verify_matrix       JSON [{kind, os, platforms, minors, setup_ruby_prefix}, ...]
+#   smoke_matrix        JSON [{kind, os, platform, minor, ruby_version, toolchain_key, qemu}]
 #   has_native / has_musl / has_qemu             "true" | "false"
 #
 # Drift assertion: a platform (or a ruby minor shown on a host cell) in
@@ -180,6 +180,12 @@ minors_default = platforms.map { |platform| minors_for.call(platform) }
 # 2.31 floor and falls through to bookworm where bullseye stopped
 # shipping, as it did at ruby 4.0). `image` pins a leg no official ruby
 # image serves (riscv64 rides debian:trixie's distro ruby 3.3).
+# `setup_ruby_prefix` is the host cell's ruby/setup-ruby version
+# prefix: empty = RubyInstaller (plain `<minor>`, the mingw/ucrt ABI),
+# "mswin-" = the MSVC build of Ruby (`mswin-<minor>`, e.g. `mswin-4.1`
+# → ruby-4.1.0-x64-mswin64_140 from cache.ruby-lang.org with the
+# vcpkg/vcvars toolchain; a different ABI the mingw/ucrt gems never
+# match — RubyGems platform `x64-mswin64` vs `x64-mingw-ucrt`).
 # ---------------------------------------------------------------------
 TOPOLOGY = {
   "x86_64-linux-gnu" => {
@@ -237,6 +243,10 @@ TOPOLOGY = {
   },
   "aarch64-mingw-ucrt" => {
     job: "build-native", kind: "host-windows", os: "windows-11-arm", qemu: ""
+  },
+  "x64-mswin64" => {
+    job: "build-native", kind: "host-windows", os: "windows-latest", qemu: "",
+    setup_ruby_prefix: "mswin-"
   }
 }.freeze
 
@@ -351,7 +361,8 @@ def cell_row(name, cell, minors)
     platform: name,
     minors: minors.join(" "),
     first_minor: minors.first,
-    qemu: cell[:qemu].to_s
+    qemu: cell[:qemu].to_s,
+    setup_ruby_prefix: cell[:setup_ruby_prefix].to_s
   }
   if cell[:kind] == "docker"
     row[:toolchain_key] = cell[:image] ? "#{cell[:arch]}|image" : "#{cell[:arch]}|#{cell[:family]}"
@@ -385,19 +396,31 @@ end
 # verify_matrix: the pre-publish install + round-trip cells. Host cells
 # verify the platform gem(s) on the runner itself; linux-all verifies
 # the x86_64 gnu + musl gems and the source gem inside containers.
+# Each host group's setup-ruby prefix is the one its platforms carry in
+# TOPOLOGY (the mswin MSVC build needs `mswin-<minor>`; every other
+# host cell is the plain RubyInstaller build) — the plan asserts they
+# agree so a row can never set up an ABI its platforms cannot match.
 verify_cells = []
 host_groups = {
-  "darwin-arm" => ["macos-latest", ["arm64-darwin"]],
-  "darwin-x64" => ["macos-15-intel", ["x86_64-darwin"]],
-  "windows-x64" => ["windows-latest", %w[x64-mingw32 x64-mingw-ucrt]],
-  "windows-arm" => ["windows-11-arm", ["aarch64-mingw-ucrt"]]
+  "darwin-arm" => ["macos-latest", ["arm64-darwin"], ""],
+  "darwin-x64" => ["macos-15-intel", ["x86_64-darwin"], ""],
+  "windows-x64" => ["windows-latest", %w[x64-mingw32 x64-mingw-ucrt], ""],
+  "windows-arm" => ["windows-11-arm", ["aarch64-mingw-ucrt"], ""],
+  "windows-mswin-x64" => ["windows-latest", ["x64-mswin64"], "mswin-"]
 }
-host_groups.each do |kind, (os, names)|
+host_groups.each do |kind, (os, names, prefix)|
   kept = names.select { |name| platforms.include?(name) }
   next if kept.empty?
 
+  mismatched = kept.reject { |name| TOPOLOGY.fetch(name)[:setup_ruby_prefix].to_s == prefix }
+  unless mismatched.empty?
+    abort "native_plan: verify cell #{kind} setup-ruby prefix #{prefix.inspect} " \
+          "disagrees with TOPOLOGY for #{mismatched.join(', ')}"
+  end
+
   verify_cells << {
     kind: kind, os: os, platforms: kept.join(" "),
+    setup_ruby_prefix: prefix,
     minors: kept.flat_map { |name| minors_for.call(name) }.uniq
                          .sort_by { |m| m.split(".").map(&:to_i) }.join(" ")
   }
@@ -406,15 +429,19 @@ linux_platforms = present.keys.select { |name| name.include?("-linux-") }
 unless linux_platforms.empty?
   verify_cells << {
     kind: "linux-all", os: "ubuntu-latest",
-    platforms: linux_platforms.join(" "), minors: ""
+    platforms: linux_platforms.join(" "), minors: "",
+    setup_ruby_prefix: ""
   }
 end
 
 # smoke_matrix: one row per (platform, minor) for the published-gem
-# smoke (native-gem-smoke.yml): host runners for darwin/mingw, and
-# containers (qemu where the topology emulates) for linux. Container
-# smoke needs no pinned build image, so the floating ubuntu runners are
-# used (arm64 keeps its native arm runner).
+# smoke (native-gem-smoke.yml): host runners for darwin/mingw/mswin,
+# and containers (qemu where the topology emulates) for linux.
+# Container smoke needs no pinned build image, so the floating ubuntu
+# runners are used (arm64 keeps its native arm runner). `ruby_version`
+# is the row's setup-ruby value (`<minor>`, or `mswin-<minor>` for the
+# mswin MSVC cells) — the smoke workflow calls setup-ruby with it
+# verbatim.
 smoke_os = lambda do |cell|
   return cell[:os] if cell[:kind].to_s.start_with?("host")
   return "ubuntu-24.04-arm" if cell[:os].to_s.include?("arm")
@@ -422,12 +449,15 @@ smoke_os = lambda do |cell|
   "ubuntu-latest"
 end
 smoke_matrix = present.flat_map do |name, cell|
+  host = cell[:kind].to_s.start_with?("host")
+  prefix = cell[:setup_ruby_prefix].to_s
   minors_for.call(name).map do |minor|
     {
-      kind: cell[:kind].to_s.start_with?("host") ? "host" : "container",
+      kind: host ? "host" : "container",
       os: smoke_os.call(cell),
       platform: name,
       minor: minor,
+      ruby_version: host ? "#{prefix}#{minor}" : "",
       toolchain_key: cell[:kind] == "docker" ? toolchain_key.call(name) : "",
       qemu: cell[:qemu].to_s
     }
