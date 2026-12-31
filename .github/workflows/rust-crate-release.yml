@@ -228,15 +228,11 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
+          # no sibling checkout inside the repo tree here: cargo publish
+          # refuses a dirty working tree, and an in-tree .org-shared checkout
+          # made it dirty ("35 files ... contain changes", 0.4.10 run
+          # 52934888038). This job needs no shared scripts.
           token: ${{ secrets.RELEASE_TOKEN || github.token }}
-
-      - name: Check out the shared org scripts at this workflow's pin
-        uses: actions/checkout@v7
-        with:
-          repository: ${{ job.workflow_repository }}
-          ref: ${{ job.workflow_sha }}
-          path: .org-shared
-          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
