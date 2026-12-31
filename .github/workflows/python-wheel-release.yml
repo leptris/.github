@@ -140,7 +140,11 @@ jobs:
     name: sdist (+ install self-test)
     needs: plan
     if: always() && !cancelled() && needs.plan.result == 'success'
-    runs-on: ubuntu-latest
+    # ubuntu-24.04, not ubuntu-latest: the setup-python step below asks
+    # for the SSOT floor interpreter, and actions/python-versions has no
+    # Python 3.9 build for the ubuntu-latest (26.04) image — 22.04/24.04
+    # only.
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
     timeout-minutes: 30

@@ -399,14 +399,20 @@ def plan_python(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]
         if ft_minor is not None and pid in ft_platforms:
             required_ft_tokens.append(spec["match"])
 
-    # the smoke matrix: one row per platform family the SSOT ships
+    # the smoke matrix: one row per platform family the SSOT ships.
+    # Floor-runner choice: actions/python-versions carries the floor
+    # interpreter only on some runner images — ubuntu-latest (26.04)
+    # has no Python < 3.10 build (ubuntu-24.04 does), and macOS arm64
+    # builds start at 3.13 (older floors are x64-only: macos-15-intel).
+    floor_linux_os = "ubuntu-24.04" if minor_tuple(floor) < (3, 10) else "ubuntu-latest"
+    floor_macos_os = "macos-15-intel" if minor_tuple(floor) < (3, 13) else "macos-latest"
     smoke = []
     if any(p.startswith("manylinux") for p in platforms):
-        smoke.append({"family": "linux-glibc", "os": "ubuntu-latest", "python": floor, "kind": "host", "image": ""})
+        smoke.append({"family": "linux-glibc", "os": floor_linux_os, "python": floor, "kind": "host", "image": ""})
     if any(p.startswith("musllinux") for p in platforms):
         smoke.append({"family": "linux-musl", "os": "ubuntu-latest", "python": floor, "kind": "alpine", "image": MUSL_SMOKE_IMAGE})
     if "macosx_universal2" in platforms:
-        smoke.append({"family": "macos", "os": "macos-latest", "python": floor, "kind": "host", "image": ""})
+        smoke.append({"family": "macos", "os": floor_macos_os, "python": floor, "kind": "host", "image": ""})
     if any(p.startswith("win") for p in platforms):
         smoke.append({"family": "windows", "os": "windows-latest", "python": floor, "kind": "host", "image": ""})
     if not smoke:
