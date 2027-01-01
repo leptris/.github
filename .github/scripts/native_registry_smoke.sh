@@ -52,8 +52,15 @@ if [ "$IN_CONTAINER" = "1" ]; then
   # libffi includes <linux/limits.h>, hence linux-headers on alpine).
   # The official ruby images already carry one; alpine and the plain
   # distro bases do not — a user there needs it too.
+  # cmake on alpine: a runtime dependency with no prebuilt gem for the
+  # musl platform (yeptris on s390x-linux-musl) compiles its native
+  # engine with cmake at install. Without cmake that build leaves the
+  # library unloadable, `require` raises LoadError, and the binding
+  # reinstalls the dependency from source a second time (a ~6 min
+  # rebuild under qemu on the s390x cell) — the first build must be
+  # able to finish.
   if [ -f /etc/alpine-release ]; then
-    apk add --no-cache build-base linux-headers >/dev/null
+    apk add --no-cache build-base linux-headers cmake >/dev/null
   elif ! command -v gcc >/dev/null 2>&1; then
     apt-get update -qq >/dev/null
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential >/dev/null
