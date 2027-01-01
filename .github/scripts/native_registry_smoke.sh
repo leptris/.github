@@ -4,14 +4,18 @@
 # on a host runner or inside a container; the workspace must be the
 # calling repo checkout so scripts/gem_smoke.rb is reachable.
 #
-# env: GEM; VERSION (empty = latest), PLATFORM (empty = host default),
-#      IN_CONTAINER (1 inside a container image); SMOKE_SCRIPT (default
-#      scripts/gem_smoke.rb)
+# env: GEM; VERSION (empty = latest), GEM_PLATFORM (empty = host
+#      default; legacy PLATFORM still read), IN_CONTAINER (1 inside a
+#      container image); SMOKE_SCRIPT (default scripts/gem_smoke.rb)
 set -euo pipefail
 
 GEM="${GEM:?GEM is required}"
 VERSION="${VERSION:-}"
-PLATFORM="${PLATFORM:-}"
+# GEM_PLATFORM is the canonical name: on mswin rows ruby/setup-ruby's
+# MSVC setup exports the Visual Studio `Platform=x64` variable into
+# GITHUB_ENV, which on Windows collides case-insensitively with an env
+# var named PLATFORM and silently rewrote it to "x64".
+PLATFORM="${GEM_PLATFORM:-${PLATFORM:-}}"
 IN_CONTAINER="${IN_CONTAINER:-0}"
 SMOKE_SCRIPT="${SMOKE_SCRIPT:-scripts/gem_smoke.rb}"
 
