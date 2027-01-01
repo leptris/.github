@@ -151,7 +151,12 @@ jobs:
     env:
       GEM: ${{ inputs.gem }}
       VERSION: ${{ needs.plan.outputs.version }}
-      PLATFORM: ${{ matrix.platform }}
+      # NOT `PLATFORM`: on the mswin rows ruby/setup-ruby's MSVC env
+      # setup exports the Visual Studio `Platform=x64` variable into
+      # GITHUB_ENV, which on Windows collides case-insensitively with a
+      # `PLATFORM` env var and overwrote it (the mswin smoke row then
+      # fetched for platform "x64"). GEM_PLATFORM is collision-free.
+      GEM_PLATFORM: ${{ matrix.platform }}
       SMOKE_SCRIPT: ${{ inputs.smoke_script }}
     steps:
       - uses: actions/checkout@v7
@@ -198,9 +203,9 @@ jobs:
         run: |
           set -euo pipefail
           image="$(printf '%s' "$TOOLCHAIN" | jq -r --arg k "$TOOLCHAIN_KEY" --arg m "$MINOR" '.[$k][$m] // empty')"
-          [ -n "$image" ] || { echo "::error::no toolchain image for ${PLATFORM} ruby ${MINOR}"; exit 1; }
+          [ -n "$image" ] || { echo "::error::no toolchain image for ${GEM_PLATFORM} ruby ${MINOR}"; exit 1; }
           run=(docker run --rm -v "$PWD:/work" -w /work
-               -e GEM -e VERSION -e PLATFORM -e IN_CONTAINER=1 -e SMOKE_SCRIPT)
+               -e GEM -e VERSION -e GEM_PLATFORM -e IN_CONTAINER=1 -e SMOKE_SCRIPT)
           if [ -n "$QEMU" ]; then
             run+=(--platform "$QEMU")
           fi
