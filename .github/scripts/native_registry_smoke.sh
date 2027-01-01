@@ -19,13 +19,6 @@ PLATFORM="${GEM_PLATFORM:-${PLATFORM:-}}"
 IN_CONTAINER="${IN_CONTAINER:-0}"
 SMOKE_SCRIPT="${SMOKE_SCRIPT:-scripts/gem_smoke.rb}"
 
-# mswin Ruby ships gem.cmd only (no extensionless `gem` binstub for
-# Git Bash): drive RubyGems' own CLI runner through the interpreter
-# there so the same `gem ...` invocations work on every host cell.
-if ! command -v gem >/dev/null 2>&1; then
-  gem() { ruby -rrubygems/gem_runner -e 'Gem::GemRunner.new.run(ARGV)' -- "$@"; }
-fi
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # RubyGems 3.2 (Ruby 3.0) drops a linux platform's "gnu" suffix to a nil
 # version, which then matches every linux variant — this prelude restores
@@ -65,6 +58,18 @@ if [ "$IN_CONTAINER" = "1" ]; then
     apt-get update -qq >/dev/null
     DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends build-essential >/dev/null
   fi
+fi
+
+# mswin Ruby ships gem.cmd only (no extensionless `gem` binstub for
+# Git Bash): drive RubyGems' own CLI runner through the interpreter
+# there so the same `gem ...` invocations work on every host cell.
+# Defined AFTER the container setup block above: there `command -v gem`
+# must see the real (missing) binstub so a plain-distro container
+# (debian:trixie riscv64) installs ruby-full first — a `gem` shell
+# function defined earlier would satisfy `command -v gem` and skip the
+# install, leaving `ruby: command not found` when the function runs.
+if ! command -v gem >/dev/null 2>&1; then
+  gem() { ruby -rrubygems/gem_runner -e 'Gem::GemRunner.new.run(ARGV)' -- "$@"; }
 fi
 
 retry() {
