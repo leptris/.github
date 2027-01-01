@@ -34,7 +34,12 @@ work="${TMPDIR:-/tmp}/registry-smoke-$$"
 rm -rf "$work"
 mkdir -p "$work/venv" "$work/smoke"
 "$PY" -m venv "$work/venv"
+# POSIX venvs put the interpreter in venv/bin; a Windows Python venv
+# (Git Bash / MSYS host row) puts it in venv/Scripts/python.exe.
 vp="$work/venv/bin/python"
+if [ ! -x "$vp" ]; then
+  vp="$work/venv/Scripts/python.exe"
+fi
 "$vp" -m pip install -q --upgrade pip >/dev/null 2>&1 || true
 
 # a fresh publish can take a minute to reach the CDN edge pip reads
