@@ -53,6 +53,9 @@ floor = "3.9"                         # requires-python floor (X.Y)
 abi = "abi3"                          # abi3 | versioned
 # minors: abi3 defaults to [floor]; versioned REQUIRES the full list
 # minors = ["3.10", "3.11", "3.12", "3.13", "3.14"]
+# versioned_minors (abi = "abi3" only): extra cpXY-cpXY wheels built
+# ALONGSIDE the abi3 baseline (e.g. a non-limited-API fast allele)
+# versioned_minors = ["3.12", "3.13", "3.14"]
 free_threaded = "3.14"                # false | the cpXYt minor to also build
 # free_threaded_platforms = [...]     # optional subset; default = platforms
 platforms = [
@@ -108,6 +111,7 @@ declares exactly one `runtime`).
 | `floor` | the `requires-python` floor, `X.Y` (must equal `pyproject.toml`) |
 | `abi` | `abi3` (one wheel per platform, `cp<floor>-abi3`) or `versioned` (one wheel per declared minor) |
 | `minors` | abi3: optional, defaults to `[floor]`; versioned: required, the full `cpXY` list, starting at the floor |
+| `versioned_minors` | optional (abi3 only): X.Y list of extra per-version `cpXY-cpXY` wheels built on every platform alongside the abi3 baseline; each entry must be >= `floor` and unique |
 | `free_threaded` | `false`, or the free-threaded interpreter minor (e.g. `"3.14"` → `cp314t` wheels) |
 | `free_threaded_platforms` | optional subset of `platforms` that builds the free-threaded wheel; default: all |
 | `platforms` | canonical platform ids from the shared vocabulary (§1.1) |
@@ -190,7 +194,9 @@ Every shared workflow starts with a `plan` job that
 
 - an SSOT schema violation (missing/ill-typed key, unknown platform,
   unknown runner, `:latest` image, a `minors` list that does not start
-  at the floor, a `free_threaded` minor below the floor);
+  at the floor, a `free_threaded` minor below the floor, a
+  `versioned_minors` entry below the floor / duplicate, or
+  `versioned_minors` used with `abi = "versioned"`);
 - **package-metadata drift** — the SSOT `package_version` must equal
   `pyproject.toml [project].version` / `Cargo.toml [package].version` /
   `package.json version`; `pyproject.toml requires-python` must equal
@@ -231,7 +237,8 @@ copy) — or just let the `release-dryrun` caller's `plan` job fail.
 | `python_required_tokens` | JSON list of wheel-filename tokens the completeness gate requires |
 | `python_required_free_threaded` | JSON list of tokens that must carry a `cpXYt` wheel |
 | `python_required_minors` | JSON list of `cpXY` (versioned abi; empty for abi3) |
-| `python_wheel_matrix` | JSON `[{platform, match, target, os, cibw_build, archs_linux, archs_macos, archs_windows, container_engine, image_var, image, qemu, plan_cibw_environment}]` |
+| `python_required_versioned_minors` | JSON list of `cpXY` per-version wheels required alongside the abi3 baseline (`versioned_minors`; empty otherwise) |
+| `python_wheel_matrix` | JSON `[{cell_name, platform, abi, match, target, os, cibw_build, archs_linux, archs_macos, archs_windows, container_engine, image_var, image, qemu, plan_cibw_environment}]` — a `versioned_minors` SSOT adds one `<platform>-versioned` cell per platform |
 | `python_smoke_matrix` | JSON `[{family, os, python, kind: host\|alpine, image}]` |
 
 ### Plan outputs — rust
@@ -271,7 +278,7 @@ internals beyond this surface.
 | command / file | contract |
 |---|---|
 | `scripts/make-sdist.sh` | builds exactly ONE `dist/*.tar.gz` that compiles the engine at install (engine source vendored). Run on `ubuntu-latest` at the SSOT floor interpreter. |
-| `scripts/cibw_env.sh` | optional per-cell hook, run before cibuildwheel with `CELL_PLATFORM`, `CELL_OS`, `CELL_ARCH`, `ENGINE_REPO`, `ENGINE_VERSION`, `ENGINE_TAG`, `PACKAGE_VERSION`, `PLAN_CIBW_ENVIRONMENT` in the environment; prints `CIBW_*=value` lines — the repo's build recipe (`CIBW_BEFORE_ALL_LINUX/MACOS/WINDOWS`, `CIBW_BEFORE_BUILD`, `CIBW_ENVIRONMENT*`, `CIBW_TEST_COMMAND`, `CIBW_TEST_REQUIRES`, `CIBW_BUILD_FRONTEND`, …). |
+| `scripts/cibw_env.sh` | optional per-cell hook, run before cibuildwheel with `CELL_PLATFORM`, `CELL_OS`, `CELL_ARCH`, `CELL_ABI`, `ENGINE_REPO`, `ENGINE_VERSION`, `ENGINE_TAG`, `PACKAGE_VERSION`, `PLAN_CIBW_ENVIRONMENT` in the environment; prints `CIBW_*=value` lines — the repo's build recipe (`CIBW_BEFORE_ALL_LINUX/MACOS/WINDOWS`, `CIBW_BEFORE_BUILD`, `CIBW_ENVIRONMENT*`, `CIBW_TEST_COMMAND`, `CIBW_TEST_REQUIRES`, `CIBW_BUILD_FRONTEND`, …). `CELL_ABI` is `abi3` for the baseline cells and `versioned` for the extra `versioned_minors` cells. Every cell's `CIBW_ENVIRONMENT` also carries `LEPTRIS_WHEEL_ABI=abi3|versioned` from the plan, so package build code can branch on it directly. |
 | ↳ reserved keys | the workflow owns `CIBW_BUILD`, `CIBW_ARCHS_LINUX/MACOS/WINDOWS`, `CIBW_CONTAINER_ENGINE` and `CIBW_MANYLINUX_*_IMAGE` / `CIBW_MUSLLINUX_*_IMAGE`; a hook emitting one FAILS the cell. `CIBW_ENVIRONMENT` is merged: the plan fragment first, the hook's value last (it wins). Default `CIBW_TEST_COMMAND` when the hook gives none: `python scripts/runtime_smoke.py`. |
 | `scripts/runtime_smoke.py` | imports the INSTALLED package by name, round-trips a parse, exits non-zero on failure. Run by the sdist self-test, cibuildwheel's test command and the published-wheel smoke — always from a directory that is not the checkout, so the import resolves to the installed copy. |
 | `<package>.engine_version()` | the engine-version accessor (or `[python].engine_version_getter`, e.g. `libleptris_version`): returns the loaded engine's version string; the smokes assert it equals the SSOT `engine_version` (a leading `v` is tolerated). |
@@ -282,7 +289,11 @@ Packaging doctrine the `verify` job enforces on every artifact
 sdist carries ≥ 20 engine sources and a build file; macOS wheels are
 `universal2` fat Mach-O with x86_64 + arm64 slices; wheels + the sdist
 are ONE publish set (teptris-py#172); every SSOT platform token, every
-free-threaded token and every declared minor is present.
+free-threaded token and every declared minor is present. With
+`versioned_minors`, the gate requires the abi3 baseline wheel for every
+platform token AND a `cpXY-cpXY` wheel for every declared minor on
+every platform token, and rejects versioned wheels whose minor was not
+declared.
 
 ### 3.2 Rust
 
