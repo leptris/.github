@@ -1,5 +1,6 @@
 # rust-crate-ci — the org-owned CI reusable workflow for the leptris
-# rust bindings (leptris-rs, yeptris-rs, teptris-rs).
+# rust crates (bindings leptris-rs, yeptris-rs, teptris-rs, and native
+# Rust engines such as reptirs).
 #
 # ONE call reads the caller repo's leptris-runtime.toml SSOT and runs:
 #   plan      SSOT read + the vendored-snapshot pin drift assertion +
@@ -8,22 +9,31 @@
 #   test      the system-engine lane: the engine checked out at the
 #             SSOT engine tag — NEVER at main — built by the repo's
 #             scripts/build_engine.sh, then cargo build/test, cargo fmt
-#             --check and cargo clippy -D warnings (unix runners)
+#             --check and cargo clippy -D warnings (unix runners).
+#             Native Rust engines (engine_implementation = "rust") run
+#             the same cargo build/test/fmt/clippy on every [rust].os
+#             runner with no engine checkout or build_engine.sh step.
 #   vendored  the vendored-snapshot lane (the engine compiled from
-#             vendor/<engine>/ by cc — the Windows/MSVC surface too)
-#   msrv      the MSRV lane on the SSOT msrv toolchain (vendored, locked)
+#             vendor/<engine>/ by cc — the Windows/MSVC surface too);
+#             skipped for native Rust engines
+#   msrv      the MSRV lane on the SSOT msrv toolchain (vendored, locked
+#             for bindings; plain --locked for native Rust engines)
 #
 # CALLER CONTRACT (docs/runtime-native-release.md):
 #   leptris-runtime.toml   the SSOT ([rust] toolchain, msrv,
-#                          vendored_default, os, lib_path_env)
+#                          vendored_default, os, lib_path_env); native
+#                          Rust engines add engine_implementation = "rust"
+#                          and drop engine_repo/engine_version
 #   vendor/<engine>/ENGINE_VERSION or vendor/<engine>/ENGINE_REF
-#                          equal to the SSOT engine pin
+#                          equal to the SSOT engine pin (bindings only)
 #   scripts/build_engine.sh builds the checked-out engine's shared
 #                          library and prints its path on the LAST stdout
 #                          line; env: ENGINE_SRC (the engine checkout).
 #                          The workflow exports <lib_path_env>=<path>.
+#                          (bindings only)
 #   Cargo.toml             [package] version == SSOT package_version,
 #                          `vendored` feature compiles the snapshot
+#                          (bindings only)
 #
 # Permissions: every job declares contents: read — this workflow only
 # checks out and builds. The caller owns the CI concurrency group.
@@ -62,6 +72,7 @@ jobs:
       rust_test_matrix: ${{ steps.plan.outputs.rust_test_matrix }}
       rust_vendored_matrix: ${{ steps.plan.outputs.rust_vendored_matrix }}
       rust_msrv_matrix: ${{ steps.plan.outputs.rust_msrv_matrix }}
+      rust_native_engine: ${{ steps.plan.outputs.rust_native_engine }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -89,6 +100,7 @@ jobs:
             | tee -a "$GITHUB_OUTPUT"
 
       - name: Report the vendored snapshot pin
+        if: steps.plan.outputs.rust_native_engine != 'true'
         shell: bash
         env:
           PIN_FILE: ${{ steps.plan.outputs.rust_vendor_pin_file }}
@@ -101,10 +113,11 @@ jobs:
   # test: the system-engine lane against the SSOT engine tag. Windows
   # rides the vendored lane below (the MSVC engine build there is the
   # cc-compiled snapshot, exactly what a `--features vendored` consumer
-  # gets).
+  # gets). Native Rust engines (engine_implementation = "rust") test
+  # every [rust].os runner here directly: the crate is the engine.
   # ------------------------------------------------------------------
   test:
-    name: cargo test (${{ matrix.os }}, engine ${{ needs.plan.outputs.engine_tag }})
+    name: cargo test (${{ matrix.os }}${{ needs.plan.outputs.rust_native_engine == 'true' && ', native engine' || format(', engine {0}', needs.plan.outputs.engine_tag) }})
     needs: plan
     if: always() && !cancelled() && needs.plan.result == 'success'
     runs-on: ${{ matrix.os }}
@@ -124,6 +137,7 @@ jobs:
       # SSOT engine tag (misalignment 13 — yeptris-rs tested main while
       # its snapshot pinned the tag)
       - name: Check out the engine at the SSOT tag
+        if: needs.plan.outputs.rust_native_engine != 'true'
         uses: actions/checkout@v7
         with:
           repository: ${{ needs.plan.outputs.engine_repo }}
@@ -147,6 +161,7 @@ jobs:
           cargo --version
 
       - name: Build the engine shared library (SSOT tag)
+        if: needs.plan.outputs.rust_native_engine != 'true'
         id: engine
         shell: bash
         env:
@@ -191,6 +206,7 @@ jobs:
     if: >-
       always() && !cancelled() &&
       needs.plan.result == 'success' &&
+      needs.plan.outputs.rust_native_engine != 'true' &&
       needs.plan.outputs.rust_vendored_default == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
@@ -231,7 +247,7 @@ jobs:
   # msrv: the oldest Rust the crate supports downstream, from the SSOT.
   # ------------------------------------------------------------------
   msrv:
-    name: cargo test --features vendored (MSRV ${{ needs.plan.outputs.rust_msrv }})
+    name: cargo test (MSRV ${{ needs.plan.outputs.rust_msrv }}${{ needs.plan.outputs.rust_native_engine == 'true' && ', native' || ', vendored' }})
     needs: plan
     if: >-
       always() && !cancelled() &&
@@ -260,7 +276,15 @@ jobs:
           rustup default "$TOOLCHAIN"
           rustc --version
 
+      - name: cargo test --locked (MSRV, native engine)
+        if: needs.plan.outputs.rust_native_engine == 'true'
+        shell: bash
+        env:
+          CRATE: ${{ needs.plan.outputs.package_name }}
+        run: cargo test -p "$CRATE" --locked --verbose
+
       - name: cargo test --features vendored --locked
+        if: needs.plan.outputs.rust_native_engine != 'true'
         shell: bash
         env:
           CRATE: ${{ needs.plan.outputs.package_name }}

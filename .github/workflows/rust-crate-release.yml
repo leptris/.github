@@ -1,9 +1,12 @@
 # rust-crate-release — the org-owned release train for the leptris rust
-# bindings (leptris-rs, yeptris-rs, teptris-rs).
+# crates (bindings leptris-rs, yeptris-rs, teptris-rs; native Rust
+# engines such as reptirs).
 #
 # ONE release-plz flow shape, two phases:
 #   plan       reads the caller's leptris-runtime.toml SSOT, asserts the
-#              vendored engine snapshot pin equals the SSOT engine pin,
+#              vendored engine snapshot pin equals the SSOT engine pin
+#              (bindings; native Rust engines declare
+#              engine_implementation = "rust" and carry no engine pin),
 #              requires release-plz.toml [workspace] publish = false, and
 #              ENFORCES THE PATCH-ONLY LAW against the most recent
 #              crates.io publish (leptris-rs version-guard.yml, shared
@@ -19,14 +22,19 @@
 #              plan only, no PR, no publish, no tag, no release.
 #
 # CALLER CONTRACT (docs/runtime-native-release.md):
-#   leptris-runtime.toml    the SSOT (engine pin, package_version,
-#                           [rust] toolchain, msrv, vendored_default, os)
+#   leptris-runtime.toml    the SSOT (engine pin for bindings;
+#                           package_version, [rust] toolchain, msrv,
+#                           vendored_default, os; native Rust engines
+#                           add engine_implementation = "rust" and drop
+#                           engine_repo/engine_version)
 #   Cargo.toml              [package] name/version (version == SSOT)
 #   release-plz.toml        [workspace] publish = false (the shared
 #                           flow owns the guarded publish)
 #   vendor/<engine>/ENGINE_VERSION or vendor/<engine>/ENGINE_REF
-#                           (equal to the SSOT engine pin — drift fails)
+#                           (equal to the SSOT engine pin — drift fails;
+#                           bindings only)
 #   scripts/build_engine.sh (used by rust-crate-ci.yml) — not here
+#                           (bindings only)
 #
 # CALLER PERMISSIONS: a publish caller grants contents: write (tag +
 # GitHub release + release PR), pull-requests: write (release PR) and
@@ -48,10 +56,11 @@
 # the release branch can land on a protected main. Without the secret
 # the flow still works, with the documented anti-recursion caveat.
 #
-# NOTE on `cargo publish --no-verify`: the crate links a C engine at
+# NOTE on `cargo publish --no-verify`: binding crates link a C engine at
 # link time (build.rs), so cargo's verification build cannot link on a
 # clean runner without a built engine; the shared CI (rust-crate-ci.yml)
-# tests the crate against the SSOT engine tag instead.
+# tests the crate against the SSOT engine tag instead. Native Rust
+# engines publish through the same guarded step (no build.rs to link).
 
 name: rust-crate-release
 
@@ -106,6 +115,7 @@ jobs:
       rust_lib_path_env: ${{ steps.plan.outputs.rust_lib_path_env }}
       rust_vendor_pin_file: ${{ steps.plan.outputs.rust_vendor_pin_file }}
       rust_published_latest: ${{ steps.plan.outputs.rust_published_latest }}
+      rust_native_engine: ${{ steps.plan.outputs.rust_native_engine }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -123,7 +133,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Read the SSOT, verify the vendored pin, enforce patch-only
+      - name: Read the SSOT, run the plan gates, enforce patch-only
         id: plan
         shell: bash
         run: |

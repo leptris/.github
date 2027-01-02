@@ -4,7 +4,9 @@
 Reads the caller repository's ``leptris-runtime.toml`` (the per-repo
 single source of truth — docs/runtime-native-release.md), validates it
 against the shared runtime topology, and emits every downstream job's
-inputs as ``GITHUB_OUTPUT`` key=value lines.
+inputs as ``GITHUB_OUTPUT`` key=value lines. A native Rust engine
+declares ``engine_implementation = "rust"`` and drops the
+``engine_repo``/``engine_version`` pin (docs §8).
 
     python3 runtime_plan.py --kind python|rust|ts [--workflow FILE]
 
@@ -218,12 +220,29 @@ def load_ssot(root: Path) -> dict:
         ssot = tomllib.loads(path.read_text(encoding="utf-8"))
     except tomllib.TOMLDecodeError as exc:
         fail(f"leptris-runtime.toml is not valid TOML: {exc}")
-    for key in ("engine_repo", "engine_version", "package_version", "runtime"):
+    implementation = ssot.get("engine_implementation", "c")
+    if implementation not in ("c", "rust"):
+        fail(
+            "leptris-runtime.toml: engine_implementation must be \"c\" (a binding over a "
+            f"C engine) or \"rust\" (a native Rust engine), got {implementation!r}"
+        )
+    ssot["engine_implementation"] = implementation
+    if implementation == "rust":
+        if ssot.get("runtime") != "rust":
+            fail(
+                "engine_implementation = \"rust\" is only supported with runtime = \"rust\""
+            )
+        required = ("package_version", "runtime")
+    else:
+        required = ("engine_repo", "engine_version", "package_version", "runtime")
+    for key in required:
         if not isinstance(ssot.get(key), str) or not ssot[key]:
             fail(f"leptris-runtime.toml: top-level {key!r} is required (string)")
-    if not REPO_RE.match(ssot["engine_repo"]):
+    # Native Rust engine repos carry no engine pin; when the keys are
+    # present anyway they must still be well-formed.
+    if "engine_repo" in ssot and not REPO_RE.match(str(ssot["engine_repo"])):
         fail(f"engine_repo must be owner/name, got {ssot['engine_repo']!r}")
-    if not SEMVER_RE.match(ssot["engine_version"]):
+    if "engine_version" in ssot and not SEMVER_RE.match(str(ssot["engine_version"])):
         fail(f"engine_version must be X.Y.Z, got {ssot['engine_version']!r}")
     return ssot
 
@@ -561,6 +580,7 @@ def plan_rust(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]:
     section = ssot.get("rust")
     if not isinstance(section, dict):
         fail("runtime = \"rust\" requires a [rust] section")
+    native = ssot.get("engine_implementation", "c") == "rust"
 
     crate, version, rust_version = read_crate_version(root)
     if version != ssot["package_version"]:
@@ -578,9 +598,17 @@ def plan_rust(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]:
     if rust_version is not None and rust_version != msrv:
         fail(f"Cargo.toml [package].rust-version {rust_version!r} != SSOT [rust].msrv {msrv!r}")
 
-    vendored_default = section.get("vendored_default", True)
+    # Native Rust engine crates compile the engine they ship: there is no
+    # vendored C snapshot lane, so vendored_default defaults to false and
+    # an explicit true is refused.
+    vendored_default = section.get("vendored_default", not native)
     if not isinstance(vendored_default, bool):
         fail("[rust].vendored_default must be a boolean")
+    if native and vendored_default:
+        fail(
+            "[rust].vendored_default must be false for a native Rust engine "
+            "(engine_implementation = \"rust\" has no vendored engine snapshot)"
+        )
 
     os_list = section.get("os", list(RUST_OS_ALLOWED))
     if not isinstance(os_list, list) or "ubuntu-latest" not in os_list:
@@ -589,13 +617,16 @@ def plan_rust(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]:
     if stray:
         fail(f"[rust].os names unsupported runner(s) {stray}; allowed: {list(RUST_OS_ALLOWED)}")
 
-    vendor_path, vendor_version = rust_vendor_pin(root)
-    if vendor_version != ssot["engine_version"]:
-        fail(
-            f"vendored snapshot pin {vendor_path.relative_to(root)} names {vendor_version} "
-            f"but the SSOT engine_version is {ssot['engine_version']} — "
-            "refresh the vendored snapshot and the SSOT together"
-        )
+    if native:
+        vendor_path = None
+    else:
+        vendor_path, vendor_version = rust_vendor_pin(root)
+        if vendor_version != ssot["engine_version"]:
+            fail(
+                f"vendored snapshot pin {vendor_path.relative_to(root)} names {vendor_version} "
+                f"but the SSOT engine_version is {ssot['engine_version']} — "
+                "refresh the vendored snapshot and the SSOT together"
+            )
 
     plz_path = root / "release-plz.toml"
     if not plz_path.is_file():
@@ -611,9 +642,16 @@ def plan_rust(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]:
 
     check_workflow_pins(workflow, "rust", section)
 
-    lib_path_env = str(section.get("lib_path_env", f"{crate.upper()}_LIB_PATH"))
-    if not re.match(r"^[A-Z][A-Z0-9_]*$", lib_path_env):
-        fail(f"[rust].lib_path_env must be an UPPER_SNAKE env var name, got {lib_path_env!r}")
+    if native:
+        lib_path_env = section.get("lib_path_env", "")
+        if not isinstance(lib_path_env, str) or (
+            lib_path_env and not re.match(r"^[A-Z][A-Z0-9_]*$", lib_path_env)
+        ):
+            fail(f"[rust].lib_path_env must be an UPPER_SNAKE env var name, got {lib_path_env!r}")
+    else:
+        lib_path_env = str(section.get("lib_path_env", f"{crate.upper()}_LIB_PATH"))
+        if not re.match(r"^[A-Z][A-Z0-9_]*$", lib_path_env):
+            fail(f"[rust].lib_path_env must be an UPPER_SNAKE env var name, got {lib_path_env!r}")
 
     crate_for_index = crate
     index = sparse_index_versions(crate_for_index)
@@ -623,14 +661,19 @@ def plan_rust(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]:
     # release-PR gate (a release PR proposing 1.11.0 fails here).
     latest = patch_guard(crate_for_index, version, index)
 
-    test_os = [o for o in os_list if o != "windows-latest"]
-    if not test_os:
-        fail("[rust].os leaves no unix runner for the system-engine test lane")
+    if native:
+        # The crate is the engine implementation: its tests run on every
+        # [rust].os runner without an engine checkout or system library.
+        test_os = list(os_list)
+    else:
+        test_os = [o for o in os_list if o != "windows-latest"]
+        if not test_os:
+            fail("[rust].os leaves no unix runner for the system-engine test lane")
     out = {
         "runtime": "rust",
-        "engine_repo": ssot["engine_repo"],
-        "engine_version": ssot["engine_version"],
-        "engine_tag": f"v{ssot['engine_version']}",
+        "engine_repo": "" if native else ssot["engine_repo"],
+        "engine_version": "" if native else ssot["engine_version"],
+        "engine_tag": "" if native else f"v{ssot['engine_version']}",
         "package_name": crate,
         "package_version": version,
         # release-plz's workspace tag convention: <crate>-v<version>
@@ -639,11 +682,12 @@ def plan_rust(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]:
         "rust_msrv": msrv,
         "rust_vendored_default": "true" if vendored_default else "false",
         "rust_lib_path_env": lib_path_env,
-        "rust_vendor_pin_file": str(vendor_path.relative_to(root)),
+        "rust_vendor_pin_file": "" if native else str(vendor_path.relative_to(root)),
         "rust_test_matrix": json.dumps([{"os": o} for o in test_os]),
-        "rust_vendored_matrix": json.dumps([{"os": o} for o in os_list]),
+        "rust_vendored_matrix": json.dumps([] if native else [{"os": o} for o in os_list]),
         "rust_msrv_matrix": json.dumps([{"os": "ubuntu-latest"}]),
         "rust_published_latest": latest,
+        "rust_native_engine": "true" if native else "false",
     }
     return out
 
