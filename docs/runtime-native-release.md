@@ -95,8 +95,9 @@ declares exactly one `runtime`).
 
 | key | meaning | plan check |
 |---|---|---|
-| `engine_repo` | the engine repository, `owner/name` | must be `owner/name` |
-| `engine_version` | the engine release the build pins | `X.Y.Z`; the engine is checked out at `v<engine_version>` (rust/ts), and the rust vendored snapshot pin must equal it |
+| `engine_implementation` | `"c"` (default: a binding over a C engine) or `"rust"` (a native Rust engine such as `reptirs`, §8) | must be `"c"` or `"rust"`; `"rust"` requires `runtime = "rust"` and drops the `engine_repo`/`engine_version` requirement |
+| `engine_repo` | the engine repository, `owner/name` | required for `"c"`; must be `owner/name` when present |
+| `engine_version` | the engine release the build pins | required for `"c"`; `X.Y.Z`; the engine is checked out at `v<engine_version>` (rust/ts), and the rust vendored snapshot pin must equal it; validated when present for `"rust"` |
 | `package_version` | the published binding version | python: PEP 440 numeric (`X.Y.Z[.W]`); rust/npm: `X.Y.Z`; must equal the package metadata (§2) |
 | `runtime` | `python` \| `rust` \| `ts` | must match the workflow's kind |
 
@@ -120,9 +121,9 @@ declares exactly one `runtime`).
 |---|---|
 | `toolchain` | the rustup toolchain every CI/release lane installs (`uses:` cannot carry an expression, so no floating toolchain action) |
 | `msrv` | the MSRV lane toolchain; must equal `Cargo.toml [package].rust-version` when that key exists |
-| `vendored_default` | whether the vendored-snapshot lane runs (default `true`) |
-| `os` | the OS matrix; must include `ubuntu-latest`; the system-engine lane runs the non-Windows subset, the vendored lane all of it |
-| `lib_path_env` | the env var `rust-crate-ci.yml` exports for the built engine; default `<CRATE>_LIB_PATH` (`LEPTRIS_LIB_PATH`, `YEPTRIS_LIB_PATH`, `TEPTRIS_LIB_PATH`) |
+| `vendored_default` | whether the vendored-snapshot lane runs (default `true`; for `engine_implementation = "rust"` default `false` and `true` is refused) |
+| `os` | the OS matrix; must include `ubuntu-latest`; the system-engine lane runs the non-Windows subset, the vendored lane all of it; native Rust engines test every OS here |
+| `lib_path_env` | the env var `rust-crate-ci.yml` exports for the built engine; default `<CRATE>_LIB_PATH` (`LEPTRIS_LIB_PATH`, `YEPTRIS_LIB_PATH`, `TEPTRIS_LIB_PATH`); optional/empty for native Rust engines |
 | `release_plz_action`, `crates_io_auth_action` | optional pin fields (drift-asserted) |
 
 ### `[ts]` keys
@@ -238,14 +239,15 @@ copy) — or just let the `release-dryrun` caller's `plan` job fail.
 | output | shape |
 |---|---|
 | `package_name`, `package_version`, `tag` | crate name/version; `tag` = `<crate>-v<version>` (release-plz's workspace convention) |
-| `engine_repo`, `engine_version`, `engine_tag` | `engine_tag` = `v<engine_version>` |
-| `rust_toolchain`, `rust_msrv`, `rust_lib_path_env` | from the SSOT |
+| `engine_repo`, `engine_version`, `engine_tag` | `engine_tag` = `v<engine_version>`; all empty strings for a native Rust engine |
+| `rust_toolchain`, `rust_msrv`, `rust_lib_path_env` | from the SSOT (`rust_lib_path_env` is `""` for a native Rust engine) |
 | `rust_vendored_default` | `"true"` / `"false"` |
-| `rust_vendor_pin_file` | the snapshot pin file (already asserted equal) |
+| `rust_vendor_pin_file` | the snapshot pin file (already asserted equal); `""` for a native Rust engine |
 | `rust_published_latest` | the most recent crates.io publish ('' when unpublished) |
-| `rust_test_matrix` | JSON `[{os}]` — the non-Windows OSes |
-| `rust_vendored_matrix` | JSON `[{os}]` — every OS |
+| `rust_test_matrix` | JSON `[{os}]` — the non-Windows OSes (every `[rust].os` runner for a native Rust engine) |
+| `rust_vendored_matrix` | JSON `[{os}]` — every OS (`[]` for a native Rust engine) |
 | `rust_msrv_matrix` | JSON `[{os: ubuntu-latest}]` |
+| `rust_native_engine` | `"true"` when `engine_implementation = "rust"`, else `"false"` |
 
 ### Plan outputs — ts
 
@@ -766,3 +768,76 @@ TypeScript-specific: delete the dual-SHA `ENGINE_REF`
 the publish workflow owns `v<version>` + the GitHub release
 (leptris-ts, teptris-ts never created them); the smoke accessor name
 in `[ts].engine_version_fn` (`version` for leptris-ts and yeptris-ts).
+
+---
+
+## 8. Native Rust engine repositories (`engine_implementation = "rust"`)
+
+A native Rust engine (the engine implementation itself is the
+published crate — `reptirs`, the RDF 1.2 engine) joins the same shared
+train without the binding-specific engine pin. Its `leptris-runtime.toml`
+declares `engine_implementation = "rust"` and drops `engine_repo` and
+`engine_version`:
+
+```toml
+# leptris-runtime.toml — a native Rust engine (docs/runtime-native-release.md §8)
+engine_implementation = "rust"   # the crate is the engine (no C engine pin)
+package_version = "0.1.0"        # == Cargo.toml [package].version
+runtime = "rust"
+
+[rust]
+toolchain = "stable"             # the toolchain every shared lane installs
+msrv = "1.88"                    # == Cargo.toml [package].rust-version
+vendored_default = false         # refused when true: there is no vendored snapshot
+os = ["ubuntu-latest", "macos-latest", "windows-latest"]
+```
+
+### What the plan changes
+
+* `load_ssot` requires only `package_version` and `runtime` (plus the
+  `[rust]` section); `engine_repo`/`engine_version` are optional and,
+  when present, still format-validated. `engine_implementation = "rust"`
+  requires `runtime = "rust"`.
+* `plan_rust` skips `vendor/<engine>/ENGINE_VERSION` and
+  `scripts/build_engine.sh`; there is no vendored-snapshot lane
+  (`rust_vendored_default = "false"`, `rust_vendored_matrix = "[]"`)
+  and `[rust].vendored_default = true` is refused.
+* The PATCH-ONLY guard, the `release-plz.toml` `[workspace] publish =
+  false` requirement, the action-pin drift check, the crate
+  name/version/msrv agreement (`Cargo.toml [package].rust-version ==
+  [rust].msrv`) and the tag convention `<crate>-v<version>` are
+  unchanged.
+* Plan outputs `engine_repo`, `engine_version`, `engine_tag` and
+  `rust_vendor_pin_file` are empty strings,
+  `rust_native_engine = "true"`, and `rust_test_matrix` covers every
+  `[rust].os` runner (including `windows-latest`: there is no engine
+  build to exclude).
+
+### CI lanes (`rust-crate-ci.yml`)
+
+* `test` (`cargo test (ubuntu-latest, native engine)`): `cargo build
+  --workspace`, `cargo test --workspace`, `cargo fmt --all --check` and
+  `cargo clippy --workspace --all-targets -- -D warnings` (Linux) — no
+  engine checkout, no `build_engine.sh`, no `lib_path_env` export.
+* `vendored`: never runs for a native Rust engine.
+* `msrv`: `cargo test -p "$CRATE" --locked` on the SSOT `msrv`
+  toolchain (no `--features vendored`).
+
+### Release train (`rust-crate-release.yml`)
+
+The release PR (release-plz), the SSOT `package_version` sync, the
+OIDC exchange (`rust-lang/crates-io-auth-action@v1`), the sparse-index
+idempotence check, the explicit `cargo publish --no-verify -p <crate>`
+and the `<crate>-v<version>` tag + GitHub release are identical to a
+binding repo. The caller is a thin `release.yml` (the filename
+crates.io Trusted Publishing registers — the caller's filename, not the
+shared workflow's).
+
+**First publish bootstrap:** crates.io has no pending trusted-publisher
+concept for an unpublished crate. The owner publishes the first version
+once with a `publish-new`-scoped API token (`cargo publish --locked`),
+then registers the Trusted Publisher in the crate settings (provider
+GitHub Actions, repository `leptris/<repo>`, workflow filename
+`release.yml`, optional environment name), revokes the bootstrap token,
+and later releases run through the shared OIDC flow. See §4 for the
+Trusted Publisher registration details.
