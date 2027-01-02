@@ -122,6 +122,7 @@ jobs:
       python_required_tokens: ${{ steps.plan.outputs.python_required_tokens }}
       python_required_free_threaded: ${{ steps.plan.outputs.python_required_free_threaded }}
       python_required_minors: ${{ steps.plan.outputs.python_required_minors }}
+      python_required_versioned_minors: ${{ steps.plan.outputs.python_required_versioned_minors }}
       python_wheel_matrix: ${{ steps.plan.outputs.python_wheel_matrix }}
     steps:
       - uses: actions/checkout@v7
@@ -240,7 +241,7 @@ jobs:
   # CIBW_* lines; the workflow-reserved keys are rejected.
   # ------------------------------------------------------------------
   wheels:
-    name: wheels (${{ matrix.platform }})
+    name: wheels (${{ matrix.cell_name || matrix.platform }})
     needs: plan
     if: always() && !cancelled() && needs.plan.result == 'success'
     runs-on: ${{ matrix.os }}
@@ -257,6 +258,7 @@ jobs:
       ENGINE_TAG: ${{ needs.plan.outputs.engine_tag }}
       PACKAGE_VERSION: ${{ needs.plan.outputs.package_version }}
       CELL_PLATFORM: ${{ matrix.platform }}
+      CELL_ABI: ${{ matrix.abi || needs.plan.outputs.python_abi }}
       CELL_ARCH: ${{ matrix.archs_linux != '' && matrix.archs_linux || (matrix.archs_macos != '' && matrix.archs_macos || matrix.archs_windows) }}
       PLAN_CIBW_ENVIRONMENT: ${{ matrix.plan_cibw_environment }}
     steps:
@@ -346,7 +348,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: python-wheels-${{ matrix.platform }}
+          name: python-wheels-${{ matrix.cell_name || matrix.platform }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
@@ -399,6 +401,7 @@ jobs:
           REQUIRED_TOKENS: ${{ needs.plan.outputs.python_required_tokens }}
           REQUIRED_FREE_THREADED: ${{ needs.plan.outputs.python_required_free_threaded }}
           REQUIRED_MINORS: ${{ needs.plan.outputs.python_required_minors }}
+          REQUIRED_VERSIONED_MINORS: ${{ needs.plan.outputs.python_required_versioned_minors }}
           ABI: ${{ needs.plan.outputs.python_abi }}
           FREE_THREADED_MINOR: ${{ needs.plan.outputs.python_free_threaded }}
           UNIVERSAL2: ${{ contains(needs.plan.outputs.python_platforms, 'macosx_universal2') }}
@@ -410,6 +413,7 @@ jobs:
             --free-threaded "$REQUIRED_FREE_THREADED" \
             --free-threaded-minor "$FREE_THREADED_MINOR" \
             --minors "$REQUIRED_MINORS" \
+            --versioned-minors "$REQUIRED_VERSIONED_MINORS" \
             --abi "$ABI" \
             --universal2 "$UNIVERSAL2"
 

@@ -11,13 +11,15 @@ Two halves, ONE gate:
   2. platform completeness, derived from the plan outputs (never a
      hardcoded list): every SSOT platform token must appear in a wheel
      filename; every free-threaded platform must carry a cpXYt wheel;
-     abi3 wheels must all carry the abi3 tag; versioned builds must
-     cover every declared minor.
+     abi3 wheels must all carry the abi3 tag (plus optional
+     versioned_minors cpXY-cpXY wheels alongside, each covering every
+     platform); versioned builds must cover every declared minor.
 
 Usage:
   python3 python_artifacts_gate.py --artifacts-dir DIR \\
       --platforms JSON --free-threaded JSON --free-threaded-minor S \\
-      --minors JSON --abi abi3|versioned --universal2 true|false
+      --minors JSON --abi abi3|versioned --universal2 true|false \\
+      [--versioned-minors JSON]
 """
 from __future__ import annotations
 
@@ -106,6 +108,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--free-threaded", required=True, help="JSON list of free-threaded platform tokens")
     ap.add_argument("--free-threaded-minor", default="false", help="e.g. 3.14 or false")
     ap.add_argument("--minors", required=True, help="JSON list of cpXY minors (versioned abi)")
+    ap.add_argument("--versioned-minors", default="[]",
+                    help="JSON list of cpXY minors built as cpXY-cpXY wheels "
+                         "alongside the abi3 baseline (abi3 only)")
     ap.add_argument("--abi", required=True, choices=["abi3", "versioned"])
     ap.add_argument("--universal2", default="false")
     args = ap.parse_args(argv[1:])
@@ -113,6 +118,14 @@ def main(argv: list[str]) -> int:
     platforms = json.loads(args.platforms)
     free_threaded = json.loads(args.free_threaded)
     minors = json.loads(args.minors)
+    versioned_minors = json.loads(args.versioned_minors)
+    if not isinstance(versioned_minors, list):
+        fail("--versioned-minors must be a JSON list")
+    for m in versioned_minors:
+        if not isinstance(m, str) or not re.fullmatch(r"cp\d+", m):
+            fail(f"--versioned-minors entry {m!r} is not a cpXY token")
+    if versioned_minors and args.abi != "abi3":
+        fail("--versioned-minors is only valid with --abi abi3")
 
     wheels = sorted(glob.glob(os.path.join(args.artifacts_dir, "*.whl")))
     sdists = sorted(glob.glob(os.path.join(args.artifacts_dir, "*.tar.gz")))
@@ -134,10 +147,30 @@ def main(argv: list[str]) -> int:
                  f"a build leg dropped silently (have: {names})")
 
     if args.abi == "abi3":
+        allowed_ver = set(versioned_minors)
         for n in names:
             ft = re.search(r"cp\d+t-", n) is not None
-            if not ft and "-abi3-" not in n:
-                fail(f"{n}: abi3 policy violated (wheel is not -abi3- and not free-threaded)")
+            if ft or "-abi3-" in n:
+                continue
+            m = re.search(r"-(cp\d+)-(cp\d+)-", n)
+            if (m and m.group(1) == m.group(2) and
+                    m.group(1) in allowed_ver):
+                continue
+            fail(f"{n}: abi3 policy violated (wheel is neither -abi3-, "
+                 "free-threaded, nor a declared versioned cpXY-cpXY wheel)")
+        # the abi3 baseline must still exist for every platform token
+        for tok in platforms:
+            if not any(tok in n and "-abi3-" in n for n in names):
+                fail(f"abi3 baseline completeness: no -abi3- wheel for "
+                     f"platform token {tok!r}")
+        # supplementary versioned wheels: every declared minor must
+        # cover every platform token as cpXY-cpXY
+        for minor in versioned_minors:
+            tag = f"-{minor}-{minor}-"
+            for tok in platforms:
+                if not any(tok in n and tag in n for n in names):
+                    fail(f"versioned completeness: no {minor}-{minor} wheel "
+                         f"for platform token {tok!r}")
 
     if args.free_threaded_minor and args.free_threaded_minor != "false":
         a, b = args.free_threaded_minor.split(".")
@@ -158,7 +191,9 @@ def main(argv: list[str]) -> int:
             check_universal2(w)
 
     print(f"artifacts gate OK: doctrine + completeness ({len(platforms)} platforms, "
-          f"abi={args.abi}, {len(wheels)} wheels + sdist)")
+          f"abi={args.abi}, {len(wheels)} wheels + sdist"
+          + (f", versioned_minors={','.join(versioned_minors)}"
+             if versioned_minors else "") + ")")
     return 0
 
 

@@ -306,6 +306,24 @@ def plan_python(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]
     if abi not in ("abi3", "versioned"):
         fail(f"[python].abi must be \"abi3\" or \"versioned\", got {abi!r}")
 
+    # Optional supplementary per-version (non-limited-API) wheels built
+    # ALONGSIDE the abi3 baseline: versioned_minors = ["3.12", ...]
+    # adds `cpXY-cpXY` cells for each listed minor on every platform.
+    versioned_minors = section.get("versioned_minors", [])
+    if not isinstance(versioned_minors, list):
+        fail("[python].versioned_minors must be a list of X.Y minor strings")
+    if versioned_minors and abi != "abi3":
+        fail("[python].versioned_minors is only valid with abi = \"abi3\" "
+             "(extra cpXY-cpXY wheels alongside the abi3 baseline)")
+    for m in versioned_minors:
+        if not isinstance(m, str) or not MINOR_RE.match(m):
+            fail(f"[python].versioned_minors entry {m!r} is invalid "
+                 "(must be an X.Y string)")
+        if minor_tuple(m) < minor_tuple(floor):
+            fail(f"[python].versioned_minors entry {m!r} is below the floor {floor}")
+    if len(set(versioned_minors)) != len(versioned_minors):
+        fail("[python].versioned_minors has duplicates")
+
     if abi == "abi3":
         minors = section.get("minors", [floor])
         if not isinstance(minors, list) or not minors:
@@ -377,8 +395,36 @@ def plan_python(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]
     required_tokens: list[str] = []
     required_ft_tokens: list[str] = []
     required_minors: list[str] = []
+    required_versioned_minors: list[str] = []
     if abi == "versioned":
         required_minors = [f"cp{minor_nodot(m)}" for m in minors]
+    elif versioned_minors:
+        required_versioned_minors = [f"cp{minor_nodot(m)}"
+                                     for m in versioned_minors]
+
+    def make_cell(pid: str, spec: dict, target: str, image: str,
+                  cell_abi: str, cell_name: str,
+                  cell_selectors: list[str]) -> dict:
+        base_env = str(spec.get("env", ""))
+        abi_env = f"LEPTRIS_WHEEL_ABI={cell_abi}"
+        plan_env = f"{base_env} {abi_env}" if base_env else abi_env
+        return {
+            "cell_name": cell_name,
+            "platform": pid,
+            "abi": cell_abi,
+            "match": spec["match"],
+            "target": target,
+            "os": spec["os"],
+            "cibw_build": " ".join(cell_selectors),
+            "archs_linux": spec.get("archs_linux", ""),
+            "archs_macos": spec.get("archs_macos", ""),
+            "archs_windows": spec.get("archs_windows", ""),
+            "container_engine": spec["engine"],
+            "image_var": spec["image_var"],
+            "image": image,
+            "qemu": spec["qemu"],
+            "plan_cibw_environment": plan_env,
+        }
 
     for pid in platforms:
         spec = PY_TOPOLOGY[pid]
@@ -399,21 +445,12 @@ def plan_python(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]
         if ft_minor is not None and pid in ft_platforms:
             selectors.append(f"cp{minor_nodot(ft_minor)}t-{target}")
         image = image_overrides.get(pid, spec["image"])
-        cells.append({
-            "platform": pid,
-            "match": spec["match"],
-            "target": target,
-            "os": spec["os"],
-            "cibw_build": " ".join(selectors),
-            "archs_linux": spec.get("archs_linux", ""),
-            "archs_macos": spec.get("archs_macos", ""),
-            "archs_windows": spec.get("archs_windows", ""),
-            "container_engine": spec["engine"],
-            "image_var": spec["image_var"],
-            "image": image,
-            "qemu": spec["qemu"],
-            "plan_cibw_environment": spec["env"],
-        })
+        cells.append(make_cell(pid, spec, target, image, abi, pid, selectors))
+        if abi == "abi3" and versioned_minors:
+            vselectors = [f"cp{minor_nodot(m)}-{target}"
+                          for m in versioned_minors]
+            cells.append(make_cell(pid, spec, target, image, "versioned",
+                                   f"{pid}-versioned", vselectors))
         required_tokens.append(spec["match"])
         if ft_minor is not None and pid in ft_platforms:
             required_ft_tokens.append(spec["match"])
@@ -453,6 +490,7 @@ def plan_python(root: Path, ssot: dict, workflow: Path | None) -> dict[str, str]
         "python_required_tokens": json.dumps(required_tokens),
         "python_required_free_threaded": json.dumps(required_ft_tokens),
         "python_required_minors": json.dumps(required_minors),
+        "python_required_versioned_minors": json.dumps(required_versioned_minors),
         "python_wheel_matrix": json.dumps(cells),
         "python_smoke_matrix": json.dumps(smoke),
     })
