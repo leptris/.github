@@ -88,7 +88,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
 
       - name: Read the SSOT and emit the smoke matrix
         id: plan
@@ -231,7 +231,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
           bundler-cache: false
 
       - name: Install the published source gem and round-trip

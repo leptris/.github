@@ -194,7 +194,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
 
       - name: Resolve the release version
         id: version
@@ -424,7 +424,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
 
       - name: Read the SSOT and emit the plan
         id: plan
@@ -507,7 +507,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.4'
+          ruby-version: '4.1'
 
       - name: Generate the build-action shim
         shell: bash
@@ -888,7 +888,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
           bundler-cache: true
 
       - name: Pack the ruby-platform source gem
@@ -942,7 +942,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
           bundler-cache: true
 
       - uses: actions/download-artifact@v8
@@ -1210,7 +1210,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: '3.3'
+          ruby-version: '4.1'
 
       - uses: actions/download-artifact@v8
         with:
